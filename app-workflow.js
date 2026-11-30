@@ -1,4 +1,4 @@
-window.__BUILD_WORKFLOW = '2026.11.30-2'; // must match APP_BUILD in index.html
+window.__BUILD_WORKFLOW = '2026.11.30-3'; // must match APP_BUILD in index.html
 /* ============================================================
    HELPERS
 ============================================================ */
@@ -64,7 +64,7 @@ function stepAssigneeLabel(s){
   return ROLE_LABELS[s.role] || s.role;
 }
 function humanizeAction(a){
-  return { uploaded:'uploaded the document', step_approved:'approved a step', step_rejected:'rejected the document', resubmitted:'submitted a revised version', moved:'moved the file', reassigned:'reassigned a pending task', workflow_updated:'applied the updated workflow', project_corrected:'corrected the project', imported:'imported the document as Published' }[a] || a;
+  return { uploaded:'uploaded the document', step_approved:'approved a step', step_rejected:'rejected the document', resubmitted:'submitted a revised version', moved:'moved the file', reassigned:'reassigned a pending task', workflow_updated:'applied the updated workflow', new_version:'uploaded a new version', project_corrected:'corrected the project', imported:'imported the document as Published' }[a] || a;
 }
 // A user's EFFECTIVE roles: their primary `role` plus whatever's in their
 // `roles` array (additional roles), deduped. Deliberately does NOT special-
@@ -421,6 +421,10 @@ function statusName(s){ return s ? (STATUS_LABELS[s] || s) : '—'; }
 
 function renderDetail(docData, versions, latest, history){
   const canResubmit = latest.status === 'rejected' && (currentUser.uid === docData.createdBy || currentUser.role === 'admin');
+  // A new file can replace one still in review/approval, or revise a published one.
+  const canNewVersion = !canResubmit && (PENDING_STATUSES.includes(latest.status) || latest.status === 'published') &&
+    (currentUser.uid === docData.createdBy || currentUser.role === 'admin' ||
+     (docData.folderId && typeof canUploadToFolder === 'function' && canUploadToFolder(docData.folderId)));
   const maxStage = Math.max(...latest.steps.map(s => s.stage));
 
   // Group this document's OWN steps by stage (not the live global config —
@@ -537,6 +541,11 @@ function renderDetail(docData, versions, latest, history){
       <div class="stage-track">${stageNodes}</div>
       <div style="padding:2px 0;">${stepRows}</div>
       ${canResubmit ? `<button class="btn btn-gold" onclick="openResubmitModal('${activeDocId}')" style="margin-top:12px;">Submit Revised Version</button>` : ''}
+      ${canNewVersion ? `<div style="margin-top:12px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <button class="btn btn-outline-orange" onclick="openResubmitModal('${activeDocId}','${latest.status === 'published' ? 'revise' : 'replace'}')">&#8679; Upload New Version</button>
+        <span class="fm-muted" style="font-size:12.5px;">${latest.status === 'published'
+          ? 'Upload a new revision. It goes through approval; the published version stays available until the new one is published.'
+          : 'Replace this file while it is still in review/approval. The new file starts approval again from the first step.'}</span></div>` : ''}
     </div>
     <h4 class="doc-section-title doc-section-head">Documents</h4>
     <div class="card doc-page-card" style="overflow-x:auto;">${filesTable}</div>
@@ -684,8 +693,18 @@ function setResubFile(file){
   document.getElementById('resubDzText').classList.add('hidden');
   document.getElementById('resubFilePillWrap').innerHTML = `<div class="filepill">&#128206; ${escapeHtml(file.name)}</div>`;
 }
-function openResubmitModal(docId){
+let resubMode = 'resubmit';  // 'resubmit' (after rejection) | 'replace' (while pending) | 'revise' (after publish)
+const RESUB_BTN = { resubmit: 'Submit Revised Version', replace: 'Upload & Restart Approval', revise: 'Upload New Revision' };
+function openResubmitModal(docId, mode){
   activeDocId = docId; resubFile = null;
+  resubMode = mode || 'resubmit';
+  document.getElementById('resubTitle').textContent = resubMode === 'resubmit' ? 'Submit Revised Version' : 'Upload New Version';
+  document.getElementById('resubmitConfirmBtn').textContent = RESUB_BTN[resubMode];
+  const note = document.getElementById('resubNote');
+  note.classList.toggle('hidden', resubMode === 'resubmit');
+  note.innerHTML = resubMode === 'replace'
+    ? 'The current file is <b>still in review/approval</b>. It will be marked <i>Replaced by newer version</i>, its pending approvals are cancelled, and the new file starts approval from the first step. The old file stays in the Documents list.'
+    : 'The current file is <b>Published</b> and stays available. The new revision goes through approval and replaces it once it is published.';
   document.getElementById('resubDzText').classList.remove('hidden');
   document.getElementById('resubFilePillWrap').innerHTML = '';
   document.getElementById('resubRevision').value = '';
@@ -711,7 +730,7 @@ function submitResubmission(){
       : resolveWorkflowForCategory(docData.category);
     if(!resolved){
       toast(typeof getUploadWorkflowIssue === 'function' ? getUploadWorkflowIssue(docData.folderId, docData.category) : getWorkflowResolutionIssue(docData.category), 'err');
-      btn.disabled = false; btn.textContent = 'Submit Revised Version';
+      btn.disabled = false; btn.textContent = RESUB_BTN[resubMode];
       return;
     }
     return docRef.collection('versions').orderBy('versionNo','desc').limit(1).get().then(vs => {
@@ -724,7 +743,7 @@ function submitResubmission(){
 
       task.on('state_changed',
         snap => { document.getElementById('resubProgressBar').style.width = ((snap.bytesTransferred/snap.totalBytes)*100) + '%'; },
-        err => { toast('Upload failed: ' + err.message, 'err'); btn.disabled = false; btn.textContent = 'Submit Revised Version'; },
+        err => { toast('Upload failed: ' + err.message, 'err'); btn.disabled = false; btn.textContent = RESUB_BTN[resubMode]; },
         () => task.snapshot.ref.getDownloadURL().then(url => {
           const ts = firebase.firestore.Timestamp.now();
           const versionData = {
@@ -738,18 +757,21 @@ function submitResubmission(){
           };
           const batch = db.batch();
           batch.set(newVersionRef, versionData);
-          batch.update(oldVersionDoc.ref, { supersededBy: newVersionRef.id });
+          const oldStatus = oldVersionDoc.data().status;
+          const oldWasPending = PENDING_STATUSES.includes(oldStatus);
+          batch.update(oldVersionDoc.ref, oldWasPending ? { supersededBy: newVersionRef.id, status: 'superseded' } : { supersededBy: newVersionRef.id });
           batch.update(docRef, { currentVersionNo: newVersionNo, currentVersionId: newVersionRef.id, status: versionData.status,
             currentFileName: resubFile.name, currentFileURL: url, currentRevision: revision, updatedAt: ts });
           batch.set(newVersionRef.collection('history').doc(), {
-            action: 'resubmitted', actor: currentUser.uid, actorName: currentUser.name, timestamp: ts, remarks: null,
-            fromStatus: 'rejected', toStatus: versionData.status, allocatedTo: resolved.steps.filter(s => s.stage === 0).map(stepAssigneeLabel).join(', ')
+            action: oldStatus === 'rejected' ? 'resubmitted' : 'new_version', actor: currentUser.uid, actorName: currentUser.name, timestamp: ts,
+            remarks: oldWasPending ? `Replaced v${newVersionNo - 1} while it was ${statusName(oldStatus)}` : (oldStatus === 'published' ? `New revision of published v${newVersionNo - 1}` : null),
+            fromStatus: oldStatus || 'rejected', toStatus: versionData.status, allocatedTo: resolved.steps.filter(s => s.stage === 0).map(stepAssigneeLabel).join(', ')
           });
           batch.commit().then(() => {
             notifyTask(resolved.steps.filter(s => s.stage === 0), `${docData.drawingNumber} — ${docData.title} resubmitted (v${newVersionNo}) and needs review.`, activeDocId);
-            toast('Revised version submitted for review.', 'ok');
+            toast(resubMode === 'resubmit' ? 'Revised version submitted for review.' : `Version ${newVersionNo} uploaded and sent for approval.`, 'ok');
             closeModal('resubmitModalOverlay');
-            btn.disabled = false; btn.textContent = 'Submit Revised Version';
+            btn.disabled = false; btn.textContent = RESUB_BTN[resubMode];
             openDocumentDetail(activeDocId);
           });
         })
