@@ -327,6 +327,7 @@
   .modal-overlay.active{display:flex;}
   .modal{background:#fff; border-radius:14px; width:100%; max-width:560px; box-shadow:0 30px 70px -20px rgba(0,0,0,.4); animation:pop .16s ease;}
   .modal.wide{max-width:760px;}
+  .multi-up-table{width:100%; border-collapse:collapse; font-size:12.5px;} .multi-up-table th{position:sticky; top:0; background:var(--bg); text-align:left; padding:6px 8px; font-size:11px; text-transform:uppercase; color:var(--text-muted);} .multi-up-table td{padding:4px 8px; border-top:1px solid var(--border); vertical-align:middle;} .multi-up-table input{padding:5px 8px; font-size:12.5px; margin:0;}
   .im-check{display:flex; gap:8px; align-items:center; font-size:13px; margin-top:8px; cursor:pointer;}
   .im-check input{width:auto; margin:0;}
   .im-st{font-size:12.5px;} .im-st.ok{color:var(--teal, #12806A); font-weight:600;} .im-st.err{color:var(--red);} .im-st.skip{color:var(--text-muted);} .im-st.run{color:var(--gold, #B85A10); font-weight:600;}
@@ -960,8 +961,9 @@
 <!-- ---------------- RESUBMIT MODAL ---------------- -->
 <div class="modal-overlay" id="resubmitModalOverlay">
   <div class="modal">
-    <div class="modal-head"><h3>Submit Revised Version</h3><button class="modal-close" onclick="closeModal('resubmitModalOverlay')">&times;</button></div>
+    <div class="modal-head"><h3 id="resubTitle">Submit Revised Version</h3><button class="modal-close" onclick="closeModal('resubmitModalOverlay')">&times;</button></div>
     <div class="modal-body">
+      <div class="auth-hint hidden" id="resubNote" style="margin:0 0 12px;"></div>
       <div class="field"><label>New file</label>
         <label class="dropzone" id="resubDropzone" for="resubFileInput">
           <div id="resubDzText"><strong>Click to choose a file</strong></div>
@@ -1292,12 +1294,12 @@
         <form id="uploadForm" onsubmit="return handleUpload(event)">
         <div class="upload-grid">
           <div class="field full">
-            <label>File</label>
+            <label>File(s)</label>
             <label class="dropzone" id="dropzone" for="fileInput">
-              <div id="dzText"><strong>Click to choose a file</strong> or drag and drop &mdash; PDF, DWG, image, or Office file</div>
+              <div id="dzText"><strong>Click to choose one or more files</strong> or drag and drop &mdash; PDF, DWG, image, or Office file</div>
               <div id="filePillWrap"></div>
             </label>
-            <input type="file" id="fileInput" class="hidden">
+            <input type="file" id="fileInput" class="hidden" multiple>
           </div>
           <select id="fFolder" class="hidden" onchange="onUploadFolderChange()"><option value="">Select folder&hellip;</option></select>
           <div class="field"><label>Project</label>
@@ -1316,9 +1318,15 @@
             </select>
             <div class="auth-hint" id="uploadWorkflowHint" style="margin-top:6px;"></div>
           </div>
-          <div class="field"><label>Drawing / Document No.</label><input type="text" id="fDrawingNo" placeholder="e.g., STR-FDN-003" required></div>
+          <div class="field single-only"><label>Drawing / Document No.</label><input type="text" id="fDrawingNo" placeholder="e.g., STR-FDN-003" required></div>
           <div class="field"><label>Revision</label><input type="text" id="fRevision" placeholder="e.g., Rev-A" required></div>
-          <div class="field full"><label>Title</label><input type="text" id="fTitle" placeholder="e.g., Foundation Plan &ndash; Tower B" required></div>
+          <div class="field full single-only"><label>Title</label><input type="text" id="fTitle" placeholder="e.g., Foundation Plan &ndash; Tower B" required></div>
+          <div class="field full hidden" id="multiFilesWrap">
+            <label>Files to upload <span class="fm-muted" style="font-weight:400;">&mdash; each becomes its own document with its own approval. Drawing No. and Title come from the file name; edit them if needed.</span></label>
+            <div style="max-height:260px; overflow:auto; border:1px solid var(--border); border-radius:8px;">
+              <table class="multi-up-table"><thead><tr><th style="width:34px;">#</th><th>File</th><th style="width:170px;">Drawing / Doc No.</th><th>Title</th><th style="width:90px;">Status</th><th style="width:30px;"></th></tr></thead><tbody id="multiFilesBody"></tbody></table>
+            </div>
+          </div>
           <div class="progress-wrap" id="progressWrap"><div class="progress-bar" id="progressBar"></div></div>
           <div class="full" style="display:flex; gap:10px; margin-top:4px;">
             <button class="btn btn-orange" type="submit" id="uploadBtn">Upload &amp; Submit for Review</button>
@@ -1384,7 +1392,7 @@ const DEFAULT_WORKFLOW_STEPS = [
 ];
 const DEFAULT_STATUS_LABELS = {
   pending_review:'Pending Review', pending_approval:'Pending Approval',
-  approved:'Approved', published:'Published', rejected:'Rejected'
+  approved:'Approved', published:'Published', rejected:'Rejected', superseded:'Replaced by newer version'
 };
 let ROLE_LABELS = { ...DEFAULT_ROLE_LABELS };
 
@@ -1758,21 +1766,66 @@ dropzone.addEventListener('dragover', e => { e.preventDefault(); dropzone.classL
 dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag'));
 dropzone.addEventListener('drop', e => {
   e.preventDefault(); dropzone.classList.remove('drag');
-  if(e.dataTransfer.files[0]) setSelectedFile(e.dataTransfer.files[0]);
+  if(e.dataTransfer.files.length) addSelectedFiles(e.dataTransfer.files);
 });
-fileInput.addEventListener('change', e => { if(e.target.files[0]) setSelectedFile(e.target.files[0]); });
+fileInput.addEventListener('change', e => { if(e.target.files.length) addSelectedFiles(e.target.files); e.target.value = ''; });
+// One file = the normal form (Drawing No + Title fields). Several = a table, one row per file.
+let selectedFiles = []; // { file, drawingNumber, title, state }
+function fileDocNo(name){ const base = name.replace(/\.[^.]+$/, ''); return base.split(/\s+/)[0] || base; }
+function fileTitle(name){ return name.replace(/\.[^.]+$/, ''); }
+function addSelectedFiles(list){
+  const files = [...list];
+  if(selectedFiles.length === 0 && files.length === 1){ setSelectedFile(files[0]); return; }
+  if(selectedFiles.length === 1 && selectedFiles[0].single){ // turning a single pick into a batch: keep what was typed
+    const one = selectedFiles[0];
+    one.drawingNumber = document.getElementById('fDrawingNo').value.trim() || fileDocNo(one.file.name);
+    one.title = document.getElementById('fTitle').value.trim() || fileTitle(one.file.name);
+    one.single = false;
+  }
+  files.forEach(file => {
+    if(selectedFiles.some(x => x.file.name === file.name && x.file.size === file.size)) return; // same file twice
+    selectedFiles.push({ file, drawingNumber: fileDocNo(file.name), title: fileTitle(file.name), state: '' });
+  });
+  renderSelectedFiles();
+}
 function setSelectedFile(file){
-  selectedFile = file;
-  document.getElementById('dzText').classList.add('hidden');
-  document.getElementById('filePillWrap').innerHTML =
-    `<div class="filepill">&#128206; ${escapeHtml(file.name)} <span style="opacity:.7;">(${(file.size/1024).toFixed(0)} KB)</span></div><div style="margin-top:6px; font-size:11.5px;">Click to choose a different file</div>`;
+  selectedFiles = [{ file, single: true, drawingNumber: '', title: '', state: '' }];
+  renderSelectedFiles();
+}
+function removeSelectedFile(i){ selectedFiles.splice(i, 1); if(selectedFiles.length === 1) selectedFiles[0].single = false; renderSelectedFiles(); }
+function renderSelectedFiles(){
+  const multi = selectedFiles.length > 1 || (selectedFiles.length === 1 && !selectedFiles[0].single);
+  selectedFile = selectedFiles.length === 1 ? selectedFiles[0].file : null; // kept for older code paths
+  document.querySelectorAll('#uploadForm .single-only').forEach(el => {
+    el.classList.toggle('hidden', multi);
+    el.querySelectorAll('input').forEach(inp => inp.required = !multi);
+  });
+  document.getElementById('multiFilesWrap').classList.toggle('hidden', !multi);
+  document.getElementById('dzText').classList.toggle('hidden', !!selectedFiles.length);
+  const total = selectedFiles.reduce((a, x) => a + x.file.size, 0);
+  document.getElementById('filePillWrap').innerHTML = !selectedFiles.length ? '' : (multi
+    ? `<div class="filepill">&#128206; ${selectedFiles.length} files <span style="opacity:.7;">(${(total/1048576).toFixed(1)} MB)</span></div><div style="margin-top:6px; font-size:11.5px;">Click or drop to add more files</div>`
+    : `<div class="filepill">&#128206; ${escapeHtml(selectedFiles[0].file.name)} <span style="opacity:.7;">(${(selectedFiles[0].file.size/1024).toFixed(0)} KB)</span></div><div style="margin-top:6px; font-size:11.5px;">Click or drop to choose a different file, or add more to upload several at once</div>`);
+  if(multi) document.getElementById('multiFilesBody').innerHTML = selectedFiles.map((x, i) => {
+    const issue = validateUploadFile(x.file);
+    return `<tr>
+      <td>${i + 1}</td>
+      <td style="word-break:break-all;">${escapeHtml(x.file.name)}<div class="fm-muted" style="font-size:11px;">${(x.file.size/1024).toFixed(0)} KB</div></td>
+      <td><input type="text" value="${escapeHtml(x.drawingNumber)}" oninput="selectedFiles[${i}].drawingNumber=this.value"></td>
+      <td><input type="text" value="${escapeHtml(x.title)}" oninput="selectedFiles[${i}].title=this.value"></td>
+      <td id="mfSt${i}" style="font-size:11.5px;">${issue ? `<span style="color:var(--red);">${escapeHtml(issue.split('.')[0])}</span>` : (x.state || 'Ready')}</td>
+      <td>${x.state ? '' : `<button type="button" class="icon-btn-sm" title="Remove" onclick="removeSelectedFile(${i})">&times;</button>`}</td>
+    </tr>`;
+  }).join('');
+  const btn = document.getElementById('uploadBtn');
+  if(btn && !btn.disabled) btn.textContent = multi ? `Upload ${selectedFiles.length} Files & Submit for Review` : 'Upload & Submit for Review';
 }
 function resetUploadForm(){
-  selectedFile = null;
-  document.getElementById('dzText').classList.remove('hidden');
-  document.getElementById('filePillWrap').innerHTML = '';
+  selectedFile = null; selectedFiles = [];
+  renderSelectedFiles();
   document.getElementById('progressWrap').style.display = 'none';
   document.getElementById('progressBar').style.width = '0%';
+  const btn = document.getElementById('uploadBtn'); btn.disabled = false; btn.textContent = 'Upload & Submit for Review';
 }
 function closeDocSubmittedModal(){
   closeModal('docSubmittedModalOverlay');
@@ -1782,119 +1835,126 @@ function closeDocSubmittedModal(){
 
 function handleUpload(ev){
   ev.preventDefault();
-  if(!selectedFile){ toast('Please choose a file to upload.', 'err'); return false; }
-  const fileIssue = validateUploadFile(selectedFile);
-  if(fileIssue){ toast(fileIssue, 'err'); return false; }
-  const meta = {
+  if(!selectedFiles.length){ toast('Please choose a file to upload.', 'err'); return false; }
+  const multi = !(selectedFiles.length === 1 && selectedFiles[0].single);
+  const shared = {
     folderId: document.getElementById('fFolder').value,
     project: document.getElementById('fProject').value,
     department: document.getElementById('fDepartment').value,
     category: document.getElementById('fCategory').value,
-    drawingNumber: document.getElementById('fDrawingNo').value.trim(),
-    revision: document.getElementById('fRevision').value.trim(),
-    title: document.getElementById('fTitle').value.trim()
+    revision: document.getElementById('fRevision').value.trim()
   };
-  if(!meta.folderId){ toast('Please choose a folder.', 'err'); return false; }
-  if(!canAccessFolder(meta.folderId)){ toast("You don't have access to that folder.", 'err'); return false; }
-  const resolved = resolveWorkflowForUpload(meta.folderId, meta.category);
-  if(!resolved){
-    toast(getUploadWorkflowIssue(meta.folderId, meta.category), 'err');
-    return false;
+  if(!shared.folderId){ toast('Please choose a folder.', 'err'); return false; }
+  if(!canAccessFolder(shared.folderId)){ toast("You don't have access to that folder.", 'err'); return false; }
+  const items = selectedFiles.map(x => ({
+    ...x,
+    drawingNumber: multi ? String(x.drawingNumber || '').trim() : document.getElementById('fDrawingNo').value.trim(),
+    title: multi ? String(x.title || '').trim() : document.getElementById('fTitle').value.trim()
+  }));
+  for(const it of items){
+    const issue = validateUploadFile(it.file);
+    if(issue){ toast(`${it.file.name}: ${issue}`, 'err'); return false; }
+    if(!it.drawingNumber || !it.title){ toast(`${it.file.name}: Drawing / Doc No. and Title are required.`, 'err'); return false; }
   }
-  const initialStatus = resolved.initialStatus || 'pending_review';
+  const resolved = resolveWorkflowForUpload(shared.folderId, shared.category);
+  if(!resolved){ toast(getUploadWorkflowIssue(shared.folderId, shared.category), 'err'); return false; }
   const btn = document.getElementById('uploadBtn');
-  btn.disabled = true; btn.textContent = 'Uploading…';
-
+  btn.disabled = true; btn.textContent = multi ? `Uploading 0 of ${items.length}…` : 'Uploading…';
+  document.getElementById('progressWrap').style.display = 'block';
+  const done = [], failed = [];
+  const totalBytes = items.reduce((a, x) => a + x.file.size, 0) || 1;
+  const sent = items.map(() => 0);
+  const setRow = (i, html) => { const el = document.getElementById('mfSt' + i); if(el) el.innerHTML = html; selectedFiles[i] && (selectedFiles[i].state = html); };
+  (async () => {
+    for(let i = 0; i < items.length; i++){
+      setRow(i, '<span style="color:var(--gold, #B85A10); font-weight:600;">Uploading&hellip;</span>');
+      try {
+        await uploadOneDocument({ ...shared, drawingNumber: items[i].drawingNumber, title: items[i].title }, items[i].file, resolved, bytes => {
+          sent[i] = bytes;
+          document.getElementById('progressBar').style.width = (sent.reduce((a, b) => a + b, 0) / totalBytes * 100) + '%';
+        });
+        done.push(items[i]); setRow(i, '<span style="color:var(--teal, #12806A); font-weight:600;">&#10003; Sent</span>');
+      } catch(err) {
+        console.error('upload failed', items[i].file.name, err);
+        failed.push({ ...items[i], err }); setRow(i, `<span style="color:var(--red);">Failed</span>`);
+      }
+      if(multi) btn.textContent = `Uploading ${i + 1} of ${items.length}…`;
+    }
+    btn.disabled = false;
+    if(!done.length){
+      toast('Upload failed: ' + (failed[0] && failed[0].err && failed[0].err.message || 'unknown error'), 'err');
+      btn.textContent = multi ? `Upload ${items.length} Files & Submit for Review` : 'Upload & Submit for Review';
+      return;
+    }
+    fmLastUploadFolderId = shared.folderId;
+    if(failed.length){
+      // keep only the failed ones in the dialog so they can be retried
+      selectedFiles = failed.map(f => ({ file: f.file, drawingNumber: f.drawingNumber, title: f.title, state: '' }));
+      renderSelectedFiles();
+      document.getElementById('progressBar').style.width = '0%';
+      toast(`${done.length} uploaded, ${failed.length} failed. The failed file(s) are still listed; click Upload to try again.`, 'err');
+      return;
+    }
+    closeModal('uploadModalOverlay');
+    document.getElementById('uploadForm').reset();
+    resetUploadForm();
+    if(typeof refreshCategoryLinks === 'function') refreshCategoryLinks();
+    const wf = `${escapeHtml(resolved.configName)} (${resolved.steps.length} step${resolved.steps.length === 1 ? '' : 's'})`;
+    document.getElementById('docSubmittedDetails').innerHTML = done.length === 1
+      ? `<b>${escapeHtml(done[0].title)}</b><br>Folder: ${escapeHtml(folderPath(shared.folderId))}<br>Drawing No: ${escapeHtml(done[0].drawingNumber)}<br>Workflow: ${wf}`
+      : `<b>${done.length} documents</b> submitted to ${escapeHtml(folderPath(shared.folderId))}<br>Workflow: ${wf}<ul style="margin:8px 0 0 18px; max-height:160px; overflow:auto;">${done.map(d => `<li>${escapeHtml(d.drawingNumber)} &mdash; ${escapeHtml(d.title)}</li>`).join('')}</ul>`;
+    openModal('docSubmittedModalOverlay');
+  })();
+  return false;
+}
+// Uploads one file as a new document (version 1) and starts its workflow.
+function uploadOneDocument(meta, file, resolved, onBytes){
+  const initialStatus = resolved.initialStatus || 'pending_review';
   const docRef = db.collection('documents').doc();
   const versionRef = docRef.collection('versions').doc();
-  const storagePath = `documents/${docRef.id}/${versionRef.id}/${selectedFile.name}`;
-  const task = storage.ref(storagePath).put(selectedFile);
-
-  document.getElementById('progressWrap').style.display = 'block';
-  task.on('state_changed',
-    snap => {
-      const pct = (snap.bytesTransferred / snap.totalBytes) * 100;
-      document.getElementById('progressBar').style.width = pct + '%';
-    },
-    err => {
-      toast('Upload failed: ' + err.message, 'err');
-      btn.disabled = false; btn.textContent = 'Submit for Review';
-    },
-    () => {
-      console.log('Storage upload complete — building Firestore record...');
-      // Use the upload snapshot directly rather than calling getDownloadURL()
-      // which makes an additional HTTP round-trip that can hang in some
-      // CORS/network configurations. The download URL can be constructed
-      // from the storage path and Firebase project bucket.
-      const bucket = task.snapshot.ref.bucket;
-      const encodedPath = encodeURIComponent(storagePath);
-      const downloadURL = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}?alt=media`;
-      console.log('Download URL constructed, writing to Firestore...');
-      try {
-          const now = firebase.firestore.FieldValue.serverTimestamp();
-          const versionData = {
-            versionNo: 1, revision: meta.revision,
-            fileName: selectedFile.name, fileURL: downloadURL, filePath: storagePath,
-            uploadedBy: currentUser.uid, uploadedByName: currentUser.name, uploadedAt: now,
-            status: initialStatus, currentStage: 0, steps: freshSteps(resolved.steps),
-            workflowConfigName: resolved.configName,
-            signedBy: null, signedAt: null, supersededBy: null,
-            docTitle: meta.title, docDrawingNumber: meta.drawingNumber, docProject: meta.project, docId: docRef.id,
-            docFolderId: meta.folderId
-          };
-          const historyRef = db.collection('documents').doc(docRef.id)
-            .collection('versions').doc(versionRef.id)
-            .collection('history').doc();
-          const batch = db.batch();
-          batch.set(docRef, {
-            title: meta.title, drawingNumber: meta.drawingNumber, project: meta.project,
-            department: meta.department, category: meta.category, folderId: meta.folderId,
-            currentFileName: selectedFile.name, currentFileURL: downloadURL, currentRevision: meta.revision,
-            currentVersionNo: 1, currentVersionId: versionRef.id, status: initialStatus,
-            createdBy: currentUser.uid, createdByName: currentUser.name,
-            createdAt: now, updatedAt: now
-          });
-          batch.set(versionRef, versionData);
-          batch.set(historyRef, {
-            action:'uploaded', actor: currentUser.uid, actorName: currentUser.name,
-            timestamp: now, remarks: null, fromStatus: null, toStatus: initialStatus,
-            allocatedTo: resolved.steps.filter(s => s.stage === 0).map(stepAssigneeLabel).join(', ')
-          });
-          batch.commit().then(() => {
-            console.log('Firestore batch committed successfully');
-            notifyTask(resolved.steps.filter(s => s.stage === 0),
-              `${meta.drawingNumber} — ${meta.title} needs your ${initialStatus === 'pending_approval' ? 'approval' : 'review'}.`, docRef.id);
-            notifySubscribers(meta.folderId, `New file in ${folderPath(meta.folderId)}: ${meta.drawingNumber} — ${meta.title}`, docRef.id);
-            fmLastUploadFolderId = meta.folderId;
-            closeModal('uploadModalOverlay');
-            document.getElementById('uploadForm').reset();
-            resetUploadForm();
-            // Show success popup
-            document.getElementById('docSubmittedDetails').innerHTML =
-              `<b>${escapeHtml(meta.title)}</b><br>Folder: ${escapeHtml(folderPath(meta.folderId))}<br>Drawing No: ${escapeHtml(meta.drawingNumber)}<br>Workflow: ${escapeHtml(resolved.configName)} (${resolved.steps.length} step${resolved.steps.length===1?'':'s'})`;
-            openModal('docSubmittedModalOverlay');
-          }).catch(err => {
-            console.error('batch.commit failed:', err.code, err.message);
-            toast('Upload failed to save: ' + err.message, 'err');
-            btn.disabled = false; btn.textContent = 'Submit for Review';
-          });
-        } catch(syncErr) {
-          console.error('Upload sync error after storage:', syncErr);
-          toast('Upload error: ' + syncErr.message, 'err');
-          btn.disabled = false; btn.textContent = 'Submit for Review';
-        }
-    }
-  );
-  return false;
+  const storagePath = `documents/${docRef.id}/${versionRef.id}/${file.name}`;
+  const task = storage.ref(storagePath).put(file);
+  task.on('state_changed', snap => onBytes && onBytes(snap.bytesTransferred));
+  return task.then(() => {
+    // Build the download URL from the path (getDownloadURL() can hang on some networks).
+    const bucket = task.snapshot.ref.bucket;
+    const downloadURL = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodeURIComponent(storagePath)}?alt=media`;
+    const now = firebase.firestore.FieldValue.serverTimestamp();
+    const first = resolved.steps.filter(s => s.stage === 0);
+    const batch = db.batch();
+    batch.set(docRef, {
+      title: meta.title, drawingNumber: meta.drawingNumber, project: meta.project,
+      department: meta.department, category: meta.category, folderId: meta.folderId,
+      currentFileName: file.name, currentFileURL: downloadURL, currentRevision: meta.revision,
+      currentVersionNo: 1, currentVersionId: versionRef.id, status: initialStatus,
+      createdBy: currentUser.uid, createdByName: currentUser.name, createdAt: now, updatedAt: now
+    });
+    batch.set(versionRef, {
+      versionNo: 1, revision: meta.revision, fileName: file.name, fileURL: downloadURL, filePath: storagePath,
+      uploadedBy: currentUser.uid, uploadedByName: currentUser.name, uploadedAt: now,
+      status: initialStatus, currentStage: 0, steps: freshSteps(resolved.steps), workflowConfigName: resolved.configName,
+      signedBy: null, signedAt: null, supersededBy: null,
+      docTitle: meta.title, docDrawingNumber: meta.drawingNumber, docProject: meta.project, docId: docRef.id, docFolderId: meta.folderId
+    });
+    batch.set(versionRef.collection('history').doc(), {
+      action: 'uploaded', actor: currentUser.uid, actorName: currentUser.name, timestamp: now, remarks: null,
+      fromStatus: null, toStatus: initialStatus, allocatedTo: first.map(stepAssigneeLabel).join(', ')
+    });
+    return batch.commit().then(() => {
+      notifyTask(first, `${meta.drawingNumber} — ${meta.title} needs your ${initialStatus === 'pending_approval' ? 'approval' : 'review'}.`, docRef.id);
+      notifySubscribers(meta.folderId, `New file in ${folderPath(meta.folderId)}: ${meta.drawingNumber} — ${meta.title}`, docRef.id);
+      return docRef.id;
+    });
+  });
 }
 </script>
 <!-- APP_BUILD: bump this (and the same value at the top of both .js files) on every release.
      The ?v= makes browsers fetch the matching files instead of an old cached copy. -->
-<script src="app-workflow.js?v=2026.11.30-2"></script>
-<script src="app-files.js?v=2026.11.30-2"></script>
+<script src="app-workflow.js?v=2026.11.30-3"></script>
+<script src="app-files.js?v=2026.11.30-3"></script>
 <script>
 (function checkBuild(){
-  var want = '2026.11.30-2';
+  var want = '2026.11.30-3';
   var wf = window.__BUILD_WORKFLOW, fl = window.__BUILD_FILES;
   if(wf === want && fl === want) return;
   // An old cached app-workflow.js / app-files.js was loaded: offer a clean reload instead of running mismatched code.
