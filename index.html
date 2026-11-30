@@ -616,6 +616,7 @@
               <button class="fm-link" onclick="openFmDashboard()">&larr; Back</button>
             </div>
             <div class="fm-meta" style="margin-bottom:12px;">Every document you can access, across all folders. Click a row to open its approval timeline.</div>
+            <div class="auth-hint hidden" id="projMismatchBar" style="margin:0 0 12px; padding:10px 14px; border-radius:8px; border-left:4px solid var(--gold-bright, #E8892B); background:#FFF6EC;"></div>
             <div class="doc-filter-row" style="margin-bottom:14px;">
               <div class="field" style="margin-bottom:0; min-width:220px;"><label>Folder</label><select id="filterFolder" onchange="applyDocFilters()"><option value="">All folders</option></select></div>
               <div class="field" style="margin-bottom:0;"><label>Project</label><select id="filterProject" onchange="applyDocFilters()"><option value="">All projects</option></select></div>
@@ -1889,11 +1890,11 @@ function handleUpload(ev){
 </script>
 <!-- APP_BUILD: bump this (and the same value at the top of both .js files) on every release.
      The ?v= makes browsers fetch the matching files instead of an old cached copy. -->
-<script src="app-workflow.js?v=2026.11.30-1"></script>
-<script src="app-files.js?v=2026.11.30-1"></script>
+<script src="app-workflow.js?v=2026.11.30-2"></script>
+<script src="app-files.js?v=2026.11.30-2"></script>
 <script>
 (function checkBuild(){
-  var want = '2026.11.30-1';
+  var want = '2026.11.30-2';
   var wf = window.__BUILD_WORKFLOW, fl = window.__BUILD_FILES;
   if(wf === want && fl === want) return;
   // An old cached app-workflow.js / app-files.js was loaded: offer a clean reload instead of running mismatched code.
