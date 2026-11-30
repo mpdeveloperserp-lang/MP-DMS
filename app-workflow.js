@@ -1,4 +1,4 @@
-window.__BUILD_WORKFLOW = '2026.11.26-2'; // must match APP_BUILD in index.html
+window.__BUILD_WORKFLOW = '2026.11.30-1'; // must match APP_BUILD in index.html
 /* ============================================================
    HELPERS
 ============================================================ */
@@ -35,6 +35,7 @@ function timeAgo(ts){
 // stage, or the upload time if it's still on the first stage.
 function stageStartMs(v){
   let ms = v.uploadedAt && v.uploadedAt.toMillis ? v.uploadedAt.toMillis() : 0;
+  if(v.stageStartedAt && v.stageStartedAt.toMillis) ms = Math.max(ms, v.stageStartedAt.toMillis()); // workflow re-applied
   (v.steps || []).forEach(s => {
     if(s.stage < v.currentStage && s.decidedAt && s.decidedAt.toMillis) ms = Math.max(ms, s.decidedAt.toMillis());
   });
@@ -63,7 +64,7 @@ function stepAssigneeLabel(s){
   return ROLE_LABELS[s.role] || s.role;
 }
 function humanizeAction(a){
-  return { uploaded:'uploaded the document', step_approved:'approved a step', step_rejected:'rejected the document', resubmitted:'submitted a revised version', moved:'moved the file', reassigned:'reassigned a pending task', imported:'imported the document as Published' }[a] || a;
+  return { uploaded:'uploaded the document', step_approved:'approved a step', step_rejected:'rejected the document', resubmitted:'submitted a revised version', moved:'moved the file', reassigned:'reassigned a pending task', workflow_updated:'applied the updated workflow', imported:'imported the document as Published' }[a] || a;
 }
 // A user's EFFECTIVE roles: their primary `role` plus whatever's in their
 // `roles` array (additional roles), deduped. Deliberately does NOT special-
@@ -531,6 +532,7 @@ function renderDetail(docData, versions, latest, history){
     </div>
     <div class="card panel doc-page-card">
       <h4 class="doc-section-title">Approval Progress</h4>
+      ${workflowChangedBanner(docData, latest)}
       <div class="stage-track">${stageNodes}</div>
       <div style="padding:2px 0;">${stepRows}</div>
       ${canResubmit ? `<button class="btn btn-gold" onclick="openResubmitModal('${activeDocId}')" style="margin-top:12px;">Submit Revised Version</button>` : ''}
@@ -1390,8 +1392,11 @@ function renderWorkflowConfigDetail(panel){
 
   panel.innerHTML = `
     <button class="btn btn-ghost btn-sm" onclick="backToWorkflowList()" style="margin-bottom:16px;">&larr; Back to Workflows</button>
-    <h3 style="margin-bottom:3px;">${escapeHtml(displayName)}</h3>
-    <div style="font-size:12.5px; color:var(--text-muted); margin-bottom:18px;">${isDefault ? 'Applies to any Document Category without its own steps below' : `Document Category: <b>${escapeHtml(category)}</b>`}</div>
+    <div style="display:flex; justify-content:space-between; gap:12px; align-items:flex-start; flex-wrap:wrap;">
+      <div><h3 style="margin-bottom:3px;">${escapeHtml(displayName)}</h3>
+      <div style="font-size:12.5px; color:var(--text-muted); margin-bottom:18px;">${isDefault ? 'Applies to any Document Category without its own steps below' : `Document Category: <b>${escapeHtml(category)}</b>`}</div></div>
+      <button class="btn btn-outline-orange btn-sm" onclick="applyWorkflowToPendingDocs(activeWorkflowCategory)" title="Restart documents still in review/approval with the workflow shown here">&#8635; Apply to documents in review</button>
+    </div>
     ${tableOrWarning}
     <div class="workflow-add-block" style="margin-top:20px; padding-top:18px; border-top:1px solid var(--border);">
       <h4>Add Workflow Mapping</h4>
@@ -2013,3 +2018,94 @@ function stopSessionListeners(){
 }
 
 listenMasters(); // public read — populate upload dropdowns even before sign-in
+
+
+/* ============================================================
+   APPLY UPDATED WORKFLOW TO DOCUMENTS ALREADY IN REVIEW (admin)
+   A document copies its approval steps when uploaded, so later workflow
+   changes don't touch it. These restart a pending document with the
+   workflow that applies now (folder reviewers/approvers, else category).
+============================================================ */
+function workflowSignature(steps){
+  return (steps || []).map(s => `${s.stage}:${s.uid || s.role || ''}`).sort().join('|');
+}
+function currentWorkflowFor(docData){
+  return typeof resolveWorkflowForUpload === 'function'
+    ? resolveWorkflowForUpload(docData.folderId, docData.category)
+    : resolveWorkflowForCategory(docData.category);
+}
+function workflowChangedBanner(docData, latest){
+  if(currentUser.role !== 'admin' || !PENDING_STATUSES.includes(latest.status)) return '';
+  const now = currentWorkflowFor(docData);
+  if(!now || workflowSignature(now.steps) === workflowSignature(latest.steps)) return '';
+  const fmt = steps => [...new Set(steps.map(s => s.stage))].sort((a, b) => a - b)
+    .map(st => steps.filter(s => s.stage === st).map(s => s.label).join(' + ')).join(' &rarr; ');
+  return `<div class="auth-hint" style="margin:0 0 14px; padding:10px 14px; border-radius:8px; border-left:4px solid var(--gold-bright, #E8892B); background:#FFF6EC;">
+    <b>The workflow has changed since this file was uploaded.</b><br>
+    This document: ${fmt(latest.steps)} &nbsp;&middot;&nbsp; Current (${escapeHtml(now.configName || 'folder')}): <b>${fmt(now.steps)}</b>
+    <div style="margin-top:8px;"><button class="btn btn-orange btn-sm" onclick="applyWorkflowToDoc('${activeDocId}','${latest.id}')">&#8635; Apply current workflow</button>
+    <span class="fm-muted" style="font-size:12px;">Restarts approval from the first step; approvals already given on this version are cleared.</span></div>
+  </div>`;
+}
+// Restart one pending version with the current workflow. Returns true if it changed.
+async function restartVersionWorkflow(docRef, docData, versionRef, v){
+  const now = currentWorkflowFor(docData);
+  if(!now || !PENDING_STATUSES.includes(v.status)) return false;
+  if(workflowSignature(now.steps) === workflowSignature(v.steps)) return false;
+  const status = now.initialStatus || 'pending_review';
+  const ts = firebase.firestore.Timestamp.now();
+  const oldLabel = [...new Set((v.steps || []).map(s => s.label))].join(' → ');
+  const newLabel = [...new Set(now.steps.map(s => s.label))].join(' → ');
+  const first = now.steps.filter(s => s.stage === 0);
+  const batch = db.batch();
+  batch.update(versionRef, { steps: freshSteps(now.steps), currentStage: 0, status, workflowConfigName: now.configName || null, stageStartedAt: ts });
+  batch.update(docRef, { status, updatedAt: ts });
+  batch.set(versionRef.collection('history').doc(), {
+    action: 'workflow_updated', actor: currentUser.uid, actorName: currentUser.name, timestamp: ts,
+    remarks: `Workflow changed: ${oldLabel} ⇒ ${newLabel}`, fromStatus: v.status, toStatus: status,
+    allocatedTo: first.map(stepAssigneeLabel).join(', ')
+  });
+  await batch.commit();
+  notifyTask(first, `${docData.drawingNumber || ''} — ${docData.title || ''} needs your ${status === 'pending_approval' ? 'approval' : 'review'} (workflow updated).`, docRef.id);
+  return true;
+}
+async function applyWorkflowToDoc(docId, versionId){
+  if(currentUser.role !== 'admin') return;
+  if(!confirm('Apply the current workflow to this document?\n\nApproval restarts from the first step, and the new first-step people are notified.')) return;
+  try {
+    const docRef = db.collection('documents').doc(docId);
+    const versionRef = docRef.collection('versions').doc(versionId);
+    const [d, v] = await Promise.all([docRef.get({ source: 'server' }), versionRef.get({ source: 'server' })]);
+    const changed = await restartVersionWorkflow(docRef, d.data(), versionRef, v.data());
+    toast(changed ? 'Updated workflow applied.' : 'This document already follows the current workflow.', 'ok');
+    openDocumentDetail(docId, { history: 'none' });
+  } catch(err) { toast('Could not apply: ' + err.message, 'err'); }
+}
+// category: '' = Default Workflow (documents whose category has no steps of its own)
+async function applyWorkflowToPendingDocs(category){
+  if(currentUser.role !== 'admin') return;
+  try {
+    const snap = await db.collection('documents').where('status', 'in', PENDING_STATUSES).get({ source: 'server' });
+    const ownCats = new Set(workflowConfigStepsData.map(s => s.category));
+    const candidates = snap.docs.filter(d => {
+      const x = d.data();
+      if(typeof resolveWorkflowForFolder === 'function' && x.folderId && resolveWorkflowForFolder(x.folderId)) return false; // folder workflow wins
+      return category === '' ? !ownCats.has(x.category || '') : x.category === category;
+    });
+    const work = [];
+    for(const d of candidates){
+      const x = d.data(); if(!x.currentVersionId) continue;
+      const vRef = d.ref.collection('versions').doc(x.currentVersionId);
+      const v = await vRef.get({ source: 'server' });
+      const now = currentWorkflowFor(x);
+      if(v.exists && now && workflowSignature(now.steps) !== workflowSignature(v.data().steps)) work.push({ d, x, vRef, v: v.data() });
+    }
+    const name = category === '' ? 'Default Workflow' : category;
+    if(!work.length){ toast(`No documents in review need updating: all of them already follow the ${name} workflow.`, 'ok'); return; }
+    const list = work.slice(0, 8).map(w => `• ${w.x.drawingNumber || ''} — ${w.x.title || ''}`).join('\n') + (work.length > 8 ? `\n… and ${work.length - 8} more` : '');
+    if(!confirm(`Apply the ${name} workflow to ${work.length} document(s) in review/approval?\n\n${list}\n\nEach restarts approval from the first step, and approvals already given are cleared.`)) return;
+    let ok = 0, failed = 0;
+    for(const w of work){ try { if(await restartVersionWorkflow(w.d.ref, w.x, w.vRef, w.v)) ok++; } catch(e){ failed++; console.error(e); } }
+    toast(`Updated workflow applied to ${ok} document(s)${failed ? `, ${failed} failed` : ''}.`, failed ? 'err' : 'ok');
+  } catch(err) { toast('Could not apply: ' + err.message, 'err'); }
+}
