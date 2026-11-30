@@ -1,4 +1,4 @@
-window.__BUILD_FILES = '2026.11.30-1'; // must match APP_BUILD in index.html
+window.__BUILD_FILES = '2026.11.30-2'; // must match APP_BUILD in index.html
 /* ============================================================
    FILE MANAGER MODULE  (app-files.js)
    IN4Suite-style document file manager, layered on the existing
@@ -442,6 +442,7 @@ function stopFilesListeners(){
 
 function onFoldersChanged(){
   syncProjectFolders();
+  renderProjectMismatchBar();
   if(fmActiveFolderId && !foldersById.has(fmActiveFolderId)) openFmDashboard({ history: 'replace' });
   if(fmPendingFolderId){
     const pid = fmPendingFolderId; fmPendingFolderId = null;
@@ -1366,18 +1367,20 @@ function runMoveFiles(){
     if(!confirm(`Move ${list.length} file(s)\nfrom: ${srcPath}\nto:   ${destPath}\n\nFiles already in review/approval keep their current approvers.`)) return;
     btn.disabled = true; btn.textContent = 'Moving…';
     const ts = firebase.firestore.FieldValue.serverTimestamp();
+    const destProject = projectNameForFolder(dest); // files moved into a project folder take that project
     const chunks = [];
     for(let i = 0; i < list.length; i += 200) chunks.push(list.slice(i, i + 200));
     return chunks.reduce((p, chunk) => p.then(() => {
       const batch = db.batch();
       chunk.forEach(d => {
         const ref = db.collection('documents').doc(d.id);
-        batch.update(ref, { folderId: dest, updatedAt: ts });
+        const newProject = destProject || d.project || '';
+        batch.update(ref, { folderId: dest, project: newProject, updatedAt: ts });
         if(d.currentVersionId){
-          batch.update(ref.collection('versions').doc(d.currentVersionId), { docFolderId: dest });
+          batch.update(ref.collection('versions').doc(d.currentVersionId), { docFolderId: dest, docProject: newProject });
           batch.set(ref.collection('versions').doc(d.currentVersionId).collection('history').doc(), {
             action: 'moved', actor: currentUser.uid, actorName: currentUser.name, timestamp: ts,
-            remarks: `Moved from ${srcPath} to ${destPath}`, fromStatus: d.status, toStatus: d.status, allocatedTo: ''
+            remarks: `Moved from ${srcPath} to ${destPath}` + (newProject !== (d.project || '') ? ` · Project: ${d.project || '—'} → ${newProject}` : ''), fromStatus: d.status, toStatus: d.status, allocatedTo: ''
           });
         }
       });
@@ -2099,3 +2102,56 @@ function clearImport(){
   imRenderPreview();
 }
 function imBeforeUnload(e){ e.preventDefault(); e.returnValue = 'An import is still running.'; return e.returnValue; }
+
+
+/* ============================================================
+   PROJECT ↔ FOLDER MISMATCH (admin)
+   A document in a project folder should carry that project. Files moved
+   before build 2026.11.30-2 kept their old project; this finds and fixes them.
+============================================================ */
+function projectMismatches(){
+  if(!fmIsAdmin()) return [];
+  return allDocsSnapshot.filter(d => {
+    if(!d.folderId || !foldersById.has(d.folderId)) return false;
+    const want = projectNameForFolder(d.folderId);
+    return want && (d.project || '') !== want;
+  });
+}
+function renderProjectMismatchBar(){
+  const bar = document.getElementById('projMismatchBar');
+  if(!bar) return;
+  const list = projectMismatches();
+  bar.classList.toggle('hidden', !list.length);
+  if(!list.length){ bar.innerHTML = ''; return; }
+  bar.innerHTML = `<b>${list.length} document${list.length === 1 ? ' has' : 's have'} a project that doesn't match ${list.length === 1 ? 'its' : 'their'} folder</b> (e.g. ${escapeHtml(list[0].drawingNumber || list[0].title || '')}: project <i>${escapeHtml(list[0].project || '—')}</i>, folder <i>${escapeHtml(folderPath(list[0].folderId))}</i>).
+    <button class="btn btn-orange btn-sm" style="margin-left:8px;" onclick="fixProjectMismatches()">Fix project from folder</button>`;
+}
+async function fixProjectMismatches(){
+  const list = projectMismatches();
+  if(!list.length){ toast('Nothing to fix.', 'ok'); return; }
+  const lines = list.slice(0, 10).map(d => `• ${d.drawingNumber || ''} — ${d.title || ''}: ${d.project || '—'} → ${projectNameForFolder(d.folderId)}`).join('\n')
+    + (list.length > 10 ? `\n… and ${list.length - 10} more` : '');
+  if(!confirm(`Set the project from the folder for ${list.length} document(s)?\n\n${lines}`)) return;
+  try {
+    const ts = firebase.firestore.FieldValue.serverTimestamp();
+    for(let i = 0; i < list.length; i += 150){
+      const batch = db.batch();
+      list.slice(i, i + 150).forEach(d => {
+        const project = projectNameForFolder(d.folderId);
+        const ref = db.collection('documents').doc(d.id);
+        batch.update(ref, { project, updatedAt: ts });
+        if(d.currentVersionId){
+          const vRef = ref.collection('versions').doc(d.currentVersionId);
+          batch.update(vRef, { docProject: project });
+          batch.set(vRef.collection('history').doc(), {
+            action: 'project_corrected', actor: currentUser.uid, actorName: currentUser.name, timestamp: ts,
+            remarks: `Project: ${d.project || '—'} → ${project} (matches folder ${folderPath(d.folderId)})`,
+            fromStatus: d.status, toStatus: d.status, allocatedTo: ''
+          });
+        }
+      });
+      await batch.commit();
+    }
+    toast(`Project corrected on ${list.length} document(s).`, 'ok');
+  } catch(err) { toast('Could not fix: ' + err.message, 'err'); }
+}
