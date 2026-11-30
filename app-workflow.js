@@ -1,4 +1,4 @@
-window.__BUILD_WORKFLOW = '2026.11.30-1'; // must match APP_BUILD in index.html
+window.__BUILD_WORKFLOW = '2026.11.30-2'; // must match APP_BUILD in index.html
 /* ============================================================
    HELPERS
 ============================================================ */
@@ -64,7 +64,7 @@ function stepAssigneeLabel(s){
   return ROLE_LABELS[s.role] || s.role;
 }
 function humanizeAction(a){
-  return { uploaded:'uploaded the document', step_approved:'approved a step', step_rejected:'rejected the document', resubmitted:'submitted a revised version', moved:'moved the file', reassigned:'reassigned a pending task', workflow_updated:'applied the updated workflow', imported:'imported the document as Published' }[a] || a;
+  return { uploaded:'uploaded the document', step_approved:'approved a step', step_rejected:'rejected the document', resubmitted:'submitted a revised version', moved:'moved the file', reassigned:'reassigned a pending task', workflow_updated:'applied the updated workflow', project_corrected:'corrected the project', imported:'imported the document as Published' }[a] || a;
 }
 // A user's EFFECTIVE roles: their primary `role` plus whatever's in their
 // `roles` array (additional roles), deduped. Deliberately does NOT special-
@@ -289,6 +289,7 @@ function populateStatusFilterOptions(){
 function renderDocsTable(){
   const body = document.getElementById('docsTableBody');
   if(!body || !currentUser) return;
+  if(typeof renderProjectMismatchBar === 'function') renderProjectMismatchBar();
   const visibleDocs = allDocsSnapshot.filter(d => typeof canAccessDoc === 'function' ? canAccessDoc(d) : true);
   const limitNote = document.getElementById('docsLimitNote');
   if(limitNote) limitNote.classList.toggle('hidden', allDocsSnapshot.length < 100);
