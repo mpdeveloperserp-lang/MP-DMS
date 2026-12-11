@@ -1,2456 +1,2328 @@
-window.__BUILD_FILES = '2026.12.11-1'; // must match APP_BUILD in index.html
-/* ============================================================
-   FILE MANAGER MODULE  (app-files.js)
-   IN4Suite-style document file manager, layered on the existing
-   approval engine in app-workflow.js (same global scope — load it
-   AFTER app-workflow.js).
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" href="data:,">
+<title>MP DMS &mdash; Document Management</title>
+<link rel="icon" href="assets/mp-logo.jpg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
+<script>try{ if(localStorage.getItem("dmsTheme")==="dark") document.documentElement.setAttribute("data-theme","dark"); }catch(e){}</script>
 
-   Covers:
-     Files            — folder tree + Knowledge
-                        Management dashboard, folder pages, search,
-                        advanced search, quick links, subscriptions
-     Folder actions   — Properties (reviewers/approvers), Permissions
-                        (User / Role / Department, apply to subfolders),
-                        New Subfolder, Delete Folder
-     Root Folder      — create / rename / delete top-level folders
-     Set Parameter    — allowed file types, max size, review/approval TAT
-     Email Config     — emails via the Firebase "Trigger Email" extension
-     Reports          — Files Details, Folder Approver Details (+ CSV)
-     Alerts           — overdue reviews/approvals with reminders
-     Move File Location — move files uploaded in a date range between folders
-     Transfer Rights  — hand one employee's folder rights/tasks to another
-     Project folders  — every project in Masters → Project Master automatically gets
-                        a root folder of the same name, and each sub-item
-                        (tower/block) a subfolder inside it
+<!-- Firebase (compat SDK — simplest for a single-file, no-build app) -->
+<script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-storage-compat.js"></script>
 
-   Firestore collections used:
-     folders/{id}        name, parentId, folderNo, description, projectMasterId
-                         (set on project folders; ID is proj_<projectMasterId>),
-                         permissions{users,roles,departments,applyToSubfolders},
-                         reviewers[uid], approvers[uid], subscribers[uid]
-     userPrefs/{uid}     quickLinks[folderId]
-     dmsSettings/params  allowedExtensions, maxFileSizeMB, reviewTatDays,
-                         approvalTatDays, folderNoDigits
-     dmsSettings/email   enabled, fromName, fromAddress, replyTo, appUrl, event flags
-     counters/folders    next (sequential folder number)
-     mail/{id}           queued emails (read by the Trigger Email extension)
-============================================================ */
-
-const FOLDER_SVG = '<svg class="fm-ficon" viewBox="0 0 24 18" aria-hidden="true"><path d="M1 3a2 2 0 0 1 2-2h6l2 2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2z" fill="#4A7CC2"/></svg>';
-const FOLDER_SVG_LG = FOLDER_SVG.replace('fm-ficon', 'km-ficon');
-const UNFILED = '__unfiled__';
-
-const DEFAULT_DMS_PARAMS = {
-  allowedExtensions: 'pdf,dwg,dxf,jpg,jpeg,png,doc,docx,xls,xlsx,ppt,pptx,zip,rar',
-  maxFileSizeMB: 50, reviewTatDays: 2, approvalTatDays: 2, folderNoDigits: 7, signatureSheet: true
-};
-const DEFAULT_EMAIL_CONFIG = {
-  enabled: false, fromName: 'MP DMS', fromAddress: '', replyTo: '', appUrl: '',
-  onTaskAssigned: true, onRejected: true, onPublished: true, onSubscribedUpload: true
-};
-
-let dmsParams = { ...DEFAULT_DMS_PARAMS };
-let emailConfig = { ...DEFAULT_EMAIL_CONFIG };
-let foldersData = [];
-let foldersById = new Map();
-let foldersLoaded = false;
-let myPrefs = { quickLinks: [] };
-let prefsLoaded = false;
-let fmActiveFolderId = null;
-let fmExpanded = new Set();
-let fmTreeFilter = '';
-let fmFolderDocs = null;
-let fmFolderDocsUnsub = null;
-let fmKmOpen = new Set(['pendReview', 'pendApproval']); // items waiting on you are open by default
-let fmOverdueOnly = false;
-let fmSearchState = null;          // { crit, label, results|null }
-let fmLinksPanel = null;           // 'quick' | 'subs' | null
-let fmFilesUnsubs = [];
-let fmFolderModal = null;          // { mode:'create'|'rename', parentId, folderId }
-let fmPropsFolderId = null;
-let permDraft = null, permEntity = 'user', permFolderId = null;
-let fmReportRows = null, fmActiveReport = null;
-let fmMoveCandidates = [];
-let fmTransferFrom = null;
-let fmLastUploadFolderId = null;
-let fmShowAllDocs = false;        // Files > All Documents panel
-let fmPendingFolderId = null;     // folder link opened before folders finished loading
-let projectMastersLoaded = false;
-let projectSyncInFlight = new Set(); // project master IDs whose folder is being created/renamed
-
-/* ---------------- small helpers ---------------- */
-// Record a Files location in browser history (opts.history: 'push' default | 'replace' | 'none')
-function fmHistory(opts, state, hash){
-  const mode = (opts && opts.history) || 'push';
-  if(mode === 'none' || typeof navPush !== 'function') return;
-  navPush(state, hash, mode === 'replace');
-}
-function showFilesView(){ if(!fmViewActive('filesView')) switchView('filesView', { skipHistory: true }); }
-function fmIsAdmin(){ return !!currentUser && currentUser.role === 'admin'; }
-function userName(uid){ const u = usersData.find(x => x.id === uid); return u ? u.name : (uid ? 'Unknown user' : '—'); }
-function fmtFolderNo(n){ return n == null ? '—' : String(n).padStart(Number(dmsParams.folderNoDigits) || 7, '0'); }
-function tsMs(ts){ return ts && ts.toMillis ? ts.toMillis() : 0; }
-function fmtDay(ts){
-  const ms = typeof ts === 'number' ? ts : tsMs(ts);
-  return ms ? new Date(ms).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—';
-}
-function fmViewActive(id){ const el = document.getElementById(id); return !!el && el.classList.contains('active'); }
-function downloadCsv(filename, headers, rows){
-  const esc = v => { const s = v == null ? '' : String(v); return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-  const csv = [headers.map(esc).join(','), ...rows.map(r => r.map(esc).join(','))].join('\r\n');
-  const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = filename;
-  document.body.appendChild(a); a.click();
-  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
-}
-function fetchAllDocuments(){
-  return db.collection('documents').orderBy('updatedAt', 'desc').limit(5000).get()
-    .then(s => s.docs.map(d => ({ id: d.id, ...d.data() })));
-}
-
-/* ---------------- folder structure ---------------- */
-function childFolders(parentId){
-  return foldersData.filter(f => (f.parentId || null) === (parentId || null)).sort((a, b) => a.name.localeCompare(b.name));
-}
-function folderChain(id){
-  const chain = []; let f = foldersById.get(id); let guard = 0;
-  while(f && guard++ < 60){ chain.unshift(f); f = f.parentId ? foldersById.get(f.parentId) : null; }
-  return chain;
-}
-function folderPath(id){
-  if(!id) return '(Unfiled)';
-  const ch = folderChain(id);
-  return ch.length ? ch.map(f => f.name).join('/') + '/' : '(Deleted folder)';
-}
-function descendantIds(id){
-  const out = []; const stack = [id];
-  while(stack.length){ const x = stack.pop(); childFolders(x).forEach(c => { out.push(c.id); stack.push(c.id); }); }
-  return out;
-}
-
-/* ---------------- permissions ----------------
-   A folder with no permission entries on itself, and none inherited from an
-   ancestor that has "applicable to subfolders" ticked, is OPEN to every
-   signed-in user. As soon as any User/Role/Department is added it becomes
-   RESTRICTED to those entities (plus Admin, the folder's creator, and its
-   reviewers/approvers). */
-function permCount(p){ return p ? (p.users || []).length + (p.roles || []).length + (p.departments || []).length : 0; }
-function permMatches(p){
-  if(!p) return false;
-  const myRoles = getUserRoles(currentUser);
-  return (p.users || []).includes(currentUser.uid) ||
-    (p.roles || []).some(r => myRoles.includes(r)) ||
-    (!!currentUser.department && (p.departments || []).includes(currentUser.department));
-}
-function governingPermissions(id){
-  const chain = folderChain(id); const gov = [];
-  chain.forEach((f, idx) => {
-    const isSelf = idx === chain.length - 1;
-    const p = f.permissions;
-    if(permCount(p) > 0 && (isSelf || p.applyToSubfolders !== false)) gov.push(p);
-  });
-  return gov;
-}
-function folderWorkflowSource(id){
-  const chain = folderChain(id);
-  for(let i = chain.length - 1; i >= 0; i--){
-    const f = chain[i];
-    if((f.reviewers || []).length || (f.approvers || []).length) return f;
+<style>
+  :root{
+    --navy:#1B3A6B;
+    --navy-dark:#0F2546;
+    --navy-soft:#2B4E85;
+    --teal:#14746F;
+    --teal-soft:#E4EFEE;
+    --gold:#B85A10;
+    --gold-bright:#F37021;
+    --gold-soft:#FEEFE3;
+    --red:#9C2B2B;
+    --red-soft:#F7E7E7;
+    --bg:#F3F4F7;
+    --card:#FFFFFF;
+    --border:#E3E6EC;
+    --text:#1E2330;
+    --text-muted:#6B7280;
+    --radius:10px;
+    --shadow:0 1px 2px rgba(20,26,41,.06), 0 8px 24px -12px rgba(20,26,41,.18);
+    --mono:'IBM Plex Mono', ui-monospace, monospace;
+    --display:'Space Grotesk', 'Inter', sans-serif;
+    --body:'Inter', sans-serif;
   }
-  return null;
-}
-function canAccessFolder(id){
-  if(!currentUser) return false;
-  if(fmIsAdmin()) return true;
-  const f = foldersById.get(id);
-  if(!f) return false;
-  if(f.createdBy === currentUser.uid) return true;
-  const src = folderWorkflowSource(id);
-  if(src && [...(src.reviewers || []), ...(src.approvers || [])].includes(currentUser.uid)) return true;
-  const gov = governingPermissions(id);
-  if(gov.length === 0) return true;
-  return gov.some(permMatches);
-}
-function isFolderRestricted(id){ return governingPermissions(id).length > 0; }
-function computeVisibleFolders(){
-  const vis = new Set();
-  foldersData.forEach(f => { if(canAccessFolder(f.id)) folderChain(f.id).forEach(a => vis.add(a.id)); });
-  return vis;
-}
-// Documents with no folder (uploaded before the File Manager existed) stay
-// visible to everyone, exactly as before.
-function canAccessDoc(d){
-  if(!currentUser) return false;
-  if(fmIsAdmin() || !d || !d.folderId) return true;
-  if(d.createdBy === currentUser.uid) return true;
-  if(!foldersById.has(d.folderId)) return false;
-  return canAccessFolder(d.folderId);
-}
-function folderOptions(onlyAccessible){
-  return foldersData
-    .filter(f => !onlyAccessible || canAccessFolder(f.id))
-    .map(f => ({ id: f.id, path: folderPath(f.id) }))
-    .sort((a, b) => a.path.localeCompare(b.path));
-}
-
-/* ---------------- folder workflow ----------------
-   If a folder (or its nearest ancestor) has Reviewers and/or Approvers set
-   in Properties, files uploaded there use them: all reviewers (parallel) ->
-   all approvers (parallel) -> Published. Otherwise the Document Category
-   workflow from Configurations → Workflow Configuration is used, exactly as before. */
-function resolveWorkflowForFolder(folderId){
-  if(!folderId) return null;
-  const src = folderWorkflowSource(folderId);
-  if(!src) return null;
-  const reviewers = src.reviewers || [], approvers = src.approvers || [];
-  const steps = []; let stage = 0;
-  if(reviewers.length){
-    reviewers.forEach(uid => steps.push({ key: 'rv_' + uid, label: 'Review — ' + userName(uid), role: '', uid, stage,
-      fromStatus: 'pending_review', toStatus: approvers.length ? 'pending_approval' : 'approved' }));
-    stage++;
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;}
+  body{
+    font-family:var(--body);
+    background:var(--bg);
+    color:var(--text);
+    -webkit-font-smoothing:antialiased;
   }
-  approvers.forEach(uid => steps.push({ key: 'ap_' + uid, label: 'Approval — ' + userName(uid), role: '', uid, stage,
-    fromStatus: 'pending_approval', toStatus: 'approved' }));
-  return {
-    configName: 'Folder: ' + folderPath(src.id),
-    initialStatus: reviewers.length ? 'pending_review' : 'pending_approval',
-    steps
-  };
-}
-function resolveWorkflowForUpload(folderId, category){
-  const byFolder = resolveWorkflowForFolder(folderId);
-  if(byFolder) return byFolder;
-  const byCategory = category ? resolveWorkflowForCategory(category) : null;
-  if(byCategory) return { ...byCategory, initialStatus: 'pending_review' };
-  return null;
-}
-function getUploadWorkflowIssue(folderId, category){
-  if(!category) return 'This folder has no reviewers/approvers set, so a Document Category is needed to pick a workflow.';
-  return getWorkflowResolutionIssue(category) || 'No workflow could be resolved for this upload.';
-}
+  h1,h2,h3,h4{font-family:var(--display); margin:0; color:var(--navy); letter-spacing:-0.01em;}
+  button{font-family:var(--body); cursor:pointer;}
+  input,select,textarea{font-family:var(--body);}
+  :focus-visible{outline:2px solid var(--gold-bright); outline-offset:2px;}
 
-/* ---------------- upload helpers ---------------- */
-function validateUploadFile(file){
-  const ext = (file.name.includes('.') ? file.name.split('.').pop() : '').toLowerCase();
-  const allowed = String(dmsParams.allowedExtensions || '').split(',').map(s => s.trim().toLowerCase().replace(/^\./, '')).filter(Boolean);
-  if(allowed.length && !allowed.includes(ext)) return `".${ext || '?'}" files aren't allowed. Allowed types: ${allowed.join(', ')} (Configurations → Set Parameter).`;
-  const max = Number(dmsParams.maxFileSizeMB) || 0;
-  if(max > 0 && file.size > max * 1024 * 1024) return `This file is ${(file.size / 1048576).toFixed(1)} MB — the limit is ${max} MB (Configurations → Set Parameter).`;
-  return null;
-}
-function notifySubscribers(folderId, message, docId){
-  const uids = new Set();
-  folderChain(folderId).forEach(f => (f.subscribers || []).forEach(u => uids.add(u)));
-  uids.delete(currentUser.uid);
-  const list = [...uids];
-  list.forEach(u => notifyUser(u, message, docId));
-  if(list.length) queueEmail('subscribedUpload', { uids: list }, message, docId);
-}
-// Upload lives inside a folder: the folder's Upload button opens this dialog
-// with the folder fixed, and Project pre-filled for project folders.
-function canUploadToFolder(folderId){
-  return canAccessFolder(folderId) && (typeof canAccessPage !== 'function' || canAccessPage('uploadView'));
-}
-function goUploadToFolder(folderId){
-  if(!foldersById.has(folderId)) return;
-  if(!canUploadToFolder(folderId)){ toast("You don't have permission to upload to this folder.", 'err'); return; }
-  const sel = document.getElementById('fFolder');
-  populateFolderSelects();
-  if(!sel || ![...sel.options].some(o => o.value === folderId)){ toast("You don't have access to this folder.", 'err'); return; }
-  sel.value = folderId;
-  document.getElementById('uploadFolderPath').textContent = 'Upload to ' + folderPath(folderId);
-  onUploadFolderChange();
-  if(typeof refreshCategoryLinks === 'function') refreshCategoryLinks();
-  openModal('uploadModalOverlay');
-}
-function closeUploadModal(){
-  closeModal('uploadModalOverlay');
-  document.getElementById('uploadForm').reset();
-  if(typeof resetUploadForm === 'function') resetUploadForm();
-  if(typeof refreshCategoryLinks === 'function') refreshCategoryLinks();
-}
+  .hidden{display:none !important;}
 
-/* ---------------- email (Firebase Trigger Email extension) ---------------- */
-function queueEmail(kind, target, message, docId){
-  if(!emailConfig.enabled) return;
-  const flag = { taskAssigned: 'onTaskAssigned', rejected: 'onRejected', published: 'onPublished', subscribedUpload: 'onSubscribedUpload' }[kind];
-  if(flag && emailConfig[flag] === false) return;
-  const roles = target.roles || [], uids = target.uids || [];
-  const emails = [...new Set(usersData
-    .filter(u => u.enabled !== false && u.email && (uids.includes(u.id) || getUserRoles(u).some(r => roles.includes(r))))
-    .map(u => u.email))];
-  if(!emails.length) return;
-  sendMailDoc(emails, 'MP DMS — ' + message.slice(0, 110), message, { kind, docId: docId || null });
-}
-function sendMailDoc(emails, subject, message, extra){
-  const link = emailConfig.appUrl ? `<p><a href="${escapeHtml(emailConfig.appUrl)}">Open MP DMS</a></p>` : '';
-  const mail = {
-    to: emails,
-    message: { subject, html: `<p>${escapeHtml(message)}</p>${link}<p style="color:#888;font-size:12px;">Automated message from MP DMS.</p>` },
-    createdAt: firebase.firestore.FieldValue.serverTimestamp(), createdBy: currentUser.uid, ...(extra || {})
-  };
-  if(emailConfig.fromAddress) mail.from = emailConfig.fromName ? `${emailConfig.fromName} <${emailConfig.fromAddress}>` : emailConfig.fromAddress;
-  if(emailConfig.replyTo) mail.replyTo = emailConfig.replyTo;
-  return db.collection('mail').add(mail).catch(err => console.error('mail queue:', err));
-}
-
-/* ============================================================
-   PROJECT FOLDERS — one folder per project, kept in sync
-   Runs in an Admin's browser (only Admin may write folders) whenever the
-   project list or the folder tree changes. Safe to run repeatedly and from
-   several admins at once: a project's folder always has the document ID
-   proj_<projectMasterId>, created inside a transaction, so it can never be
-   created twice.
-     - New project            -> new root folder with the project's name
-     - New sub-item (tower)   -> subfolder inside its project's folder
-     - Project renamed        -> folder renamed
-     - Existing folder with the same name at the same level (made by hand
-       before this feature) -> linked to the project instead of duplicated
-     - Project deleted        -> folder is KEPT (it may hold files); it just
-       stops being a project folder and can then be renamed/deleted
-============================================================ */
-function projectMasterById(id){ return (mastersData.projectMasters || []).find(p => p.id === id) || null; }
-function linkedProjectMaster(folder){ return folder && folder.projectMasterId ? projectMasterById(folder.projectMasterId) : null; }
-function projectFolderFor(masterId){ return foldersData.find(f => f.projectMasterId === masterId) || null; }
-function onProjectMastersChanged(){
-  projectMastersLoaded = true;
-  syncProjectFolders();
-  if(foldersLoaded){ renderFmTree(); renderFmMain(); }
-}
-function syncProjectFolders(){
-  if(!fmIsAdmin() || !foldersLoaded || !projectMastersLoaded) return;
-  const masters = mastersData.projectMasters || [];
-  // Top-level projects first so their folders exist before sub-items need them.
-  const ordered = [...masters.filter(m => !m.parentId), ...masters.filter(m => m.parentId)];
-  ordered.forEach(m => {
-    if(projectSyncInFlight.has(m.id)) return;
-    const existing = projectFolderFor(m.id);
-    if(existing){
-      if(existing.name !== m.name && !folderNameIssue(m.name, existing.parentId || null, existing.id)){
-        projectSyncInFlight.add(m.id);
-        db.collection('folders').doc(existing.id).update({ name: m.name, updatedAt: firebase.firestore.FieldValue.serverTimestamp() })
-          .catch(err => console.error('project folder rename:', err))
-          .finally(() => projectSyncInFlight.delete(m.id));
-      }
-      return;
-    }
-    let parentFolderId = null;
-    if(m.parentId){
-      const parentFolder = projectFolderFor(m.parentId);
-      if(!parentFolder) return; // parent's folder not created yet — next snapshot will retry
-      parentFolderId = parentFolder.id;
-    }
-    // Adopt a hand-made folder with the same name at the same level
-    const sameName = childFolders(parentFolderId).find(f => !linkedProjectMaster(f) && f.name.trim().toLowerCase() === m.name.trim().toLowerCase());
-    projectSyncInFlight.add(m.id);
-    let p;
-    if(sameName){
-      p = db.collection('folders').doc(sameName.id).update({ projectMasterId: m.id, updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
-    } else {
-      const ref = db.collection('folders').doc('proj_' + m.id);
-      const counterRef = db.collection('counters').doc('folders');
-      p = db.runTransaction(tx => Promise.all([tx.get(ref), tx.get(counterRef)]).then(([snap, cSnap]) => {
-        if(snap.exists) return; // another admin got there first
-        const n = cSnap.exists ? (cSnap.data().next || 1) : 1;
-        tx.set(counterRef, { next: n + 1 });
-        const now = firebase.firestore.FieldValue.serverTimestamp();
-        tx.set(ref, {
-          name: m.name, parentId: parentFolderId, folderNo: n, projectMasterId: m.id,
-          description: m.parentId ? 'Created automatically for this project sub-item.' : 'Created automatically for this project.',
-          permissions: { users: [], roles: [], departments: [], applyToSubfolders: true },
-          reviewers: [], approvers: [], subscribers: [],
-          createdBy: currentUser.uid, createdByName: 'Auto (Project Master)', createdAt: now, updatedAt: now
-        });
-      }));
-    }
-    p.catch(err => console.error('project folder sync:', err)).finally(() => projectSyncInFlight.delete(m.id));
-  });
-}
-// The project a folder belongs to (nearest project folder up the chain),
-// used to pre-fill Project on the Upload form.
-function projectNameForFolder(folderId){
-  const chain = folderChain(folderId);
-  for(let i = 0; i < chain.length; i++){
-    const m = linkedProjectMaster(chain[i]);
-    if(m && !m.parentId) return m.name;
+  /* ---------- Login ---------- */
+  #loginScreen{ min-height:100vh; display:flex; background:#fff; }
+  /* left: campaign creative on its own background colour, anchored to the bottom */
+  .login-hero{
+    flex:1; min-width:0; position:relative; overflow:hidden; background:#E6EAED;
+    display:flex; align-items:flex-end; justify-content:center;
   }
-  return '';
-}
-// Upload form: picking a folder fills Project; picking a Project with no folder chosen fills Folder.
-function onUploadFolderChange(){
-  const folderId = document.getElementById('fFolder').value;
-  const projSel = document.getElementById('fProject');
-  const projName = folderId ? projectNameForFolder(folderId) : '';
-  if(projName && projSel && [...projSel.options].some(o => o.value === projName)) projSel.value = projName;
-  updateUploadWorkflowHint();
-}
-function onUploadProjectChange(){
-  const folderSel = document.getElementById('fFolder');
-  const name = document.getElementById('fProject').value;
-  if(!folderSel || folderSel.value || !name) return;
-  const master = (mastersData.projectMasters || []).find(p => !p.parentId && p.name === name);
-  const folder = master ? projectFolderFor(master.id) : null;
-  if(folder && canAccessFolder(folder.id)){ folderSel.value = folder.id; updateUploadWorkflowHint(); }
-}
-
-/* ============================================================
-   LISTENERS
-============================================================ */
-function startFilesListeners(){
-  stopFilesListeners();
-  fmFilesUnsubs.push(db.collection('folders').onSnapshot(snap => {
-    foldersData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    foldersById = new Map(foldersData.map(f => [f.id, f]));
-    foldersLoaded = true;
-    onFoldersChanged();
-  }, err => { console.error('folders listener:', err); foldersLoaded = true; renderFmTree(); }));
-
-  fmFilesUnsubs.push(db.collection('userPrefs').doc(currentUser.uid).onSnapshot(snap => {
-    const d = snap.exists ? snap.data() : {};
-    myPrefs = { quickLinks: d.quickLinks || [] };
-    prefsLoaded = true;
-    renderFmLinksPanel();
-    if(fmActiveFolderId) renderFmMain();
-  }, err => { console.error('userPrefs listener:', err); prefsLoaded = true; }));
-
-  fmFilesUnsubs.push(db.collection('dmsSettings').doc('params').onSnapshot(snap => {
-    dmsParams = { ...DEFAULT_DMS_PARAMS, ...(snap.exists ? snap.data() : {}) };
-    if(!fmViewActive('setParamView')) fillSetParamForm();
-    renderQueue();
-    renderFmMain();
-  }, err => console.error('dmsSettings/params listener:', err)));
-
-  fmFilesUnsubs.push(db.collection('dmsSettings').doc('email').onSnapshot(snap => {
-    emailConfig = { ...DEFAULT_EMAIL_CONFIG, ...(snap.exists ? snap.data() : {}) };
-    if(!fmViewActive('emailConfigView')) fillEmailConfigForm();
-  }, err => console.error('dmsSettings/email listener:', err)));
-}
-
-function stopFilesListeners(){
-  fmFilesUnsubs.forEach(u => { try{ u(); }catch(e){} });
-  fmFilesUnsubs = [];
-  if(fmFolderDocsUnsub){ try{ fmFolderDocsUnsub(); }catch(e){} fmFolderDocsUnsub = null; }
-  foldersData = []; foldersById = new Map(); foldersLoaded = false;
-  myPrefs = { quickLinks: [] }; prefsLoaded = false;
-  projectSyncInFlight = new Set();
-  fmActiveFolderId = null; fmExpanded = new Set(); fmTreeFilter = ''; fmFolderDocs = null;
-  fmKmOpen = new Set(['pendReview', 'pendApproval']); fmOverdueOnly = false; fmPendingFolderId = null; fmSearchState = null; fmLinksPanel = null; fmShowAllDocs = false;
-  fmReportRows = null; fmActiveReport = null; fmMoveCandidates = []; fmTransferFrom = null;
-  dmsParams = { ...DEFAULT_DMS_PARAMS }; emailConfig = { ...DEFAULT_EMAIL_CONFIG };
-}
-
-function onFoldersChanged(){
-  syncProjectFolders();
-  renderProjectMismatchBar();
-  if(fmActiveFolderId && !foldersById.has(fmActiveFolderId)) openFmDashboard({ history: 'replace' });
-  if(fmPendingFolderId){
-    const pid = fmPendingFolderId; fmPendingFolderId = null;
-    if(foldersById.has(pid)) openFmFolder(pid, { history: 'none', noSwitch: !fmViewActive('filesView') });
-    else if(fmViewActive('filesView')) openFmDashboard({ history: 'replace' });
+  .login-hero img{ height:100%; width:auto; max-width:100%; object-fit:contain; object-position:center bottom; display:block; }
+  /* right: sign-in panel */
+  .login-side{
+    width:470px; flex:none; display:flex; flex-direction:column; justify-content:center;
+    padding:40px 48px 28px; background:#fff; box-shadow:-18px 0 40px -24px rgba(27,58,107,.35); position:relative; z-index:1;
   }
-  renderFmTree();
-  renderFmLinksPanel();
-  renderFmMain();
-  populateFolderSelects();
-  renderRootFolderView();
-  updateUploadWorkflowHint();
-  renderDocsTable();
-  if(fmActiveReport === 'approvers') runFolderApproverReport();
-}
-// Called by app-workflow.js whenever the approval queue data changes.
-function onQueueDataChanged(){
-  if(!fmActiveFolderId && !fmSearchState) renderFmMain();
-  renderAlerts();
-}
-// Called by app-workflow.js when the users list changes.
-function onFmUsersChanged(){
-  populateFolderSelects();
-  renderFmMain();
-  renderAlerts();
-}
-// Hook from switchView() in index.html
-function onFmViewShown(viewId){
-  if(viewId === 'filesView'){ renderFmTree(); renderFmMain(); }
-  if(viewId === 'setParamView') fillSetParamForm();
-  if(viewId === 'emailConfigView') fillEmailConfigForm();
-  if(viewId === 'alertsView') renderAlerts();
-  if(viewId === 'rootFolderView') renderRootFolderView();
-  if(viewId === 'moveFilesView') populateFolderSelects();
-  if(viewId === 'importDocsView'){ populateImportDest(); imRenderPreview(); }
-  if(viewId === 'transferRightsView') populateTransferUserSelects();
-}
-
-/* ============================================================
-   FILES VIEW — tree
-============================================================ */
-function renderFmTree(){
-  const el = document.getElementById('fmTree');
-  if(!el) return;
-  if(!foldersLoaded){ el.innerHTML = '<div class="master-empty">Loading&hellip;</div>'; return; }
-  if(foldersData.length === 0){
-    el.innerHTML = `<div class="master-empty">No folders yet.${fmIsAdmin() ? `<br>Root folders are created from projects.<br><button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="switchView('projectsMasterView')">+ Add a project</button>` : ''}</div>`;
-    return;
+  .login-side::before{ content:''; position:absolute; left:0; right:0; top:0; height:6px; background:linear-gradient(90deg, var(--navy) 0 60%, var(--gold-bright) 60% 100%); }
+  .login-logo{ width:150px; height:auto; display:block; margin:0 auto 18px; }
+  .login-title{ text-align:center; font-family:var(--display); font-size:21px; color:var(--navy); margin:0; }
+  .login-sub{ text-align:center; font-size:13px; color:var(--text-muted); margin:6px 0 26px; }
+  .login-side .field label{ font-weight:600; }
+  .login-side .field input{ padding:12px 13px; font-size:14px; border-radius:9px; }
+  .login-side .field input:focus{ border-color:var(--gold-bright); box-shadow:0 0 0 3px rgba(243,112,33,.15); outline:none; }
+  .pw-wrap{ position:relative; }
+  .pw-wrap input{ padding-right:64px !important; }
+  .pw-toggle{ position:absolute; right:8px; top:50%; transform:translateY(-50%); background:none; border:none; color:var(--navy-soft); font-size:12px; font-weight:700; cursor:pointer; padding:6px; }
+  .login-btn{ width:100%; padding:13px; font-size:15px; font-weight:700; border-radius:9px; background:var(--gold-bright); color:#fff; border:none; cursor:pointer; margin-top:4px; transition:filter .15s; }
+  .login-btn:hover{ filter:brightness(1.06); }
+  .login-btn:disabled{ opacity:.7; cursor:default; }
+  .login-row{ display:flex; justify-content:flex-end; margin:-4px 0 16px; }
+  .login-link{ background:none; border:none; color:var(--navy-soft); font-size:12.5px; font-weight:600; cursor:pointer; padding:0; }
+  .login-link:hover{ color:var(--gold-bright); text-decoration:underline; }
+  .auth-info{ background:var(--teal-soft); color:var(--teal); font-size:12.5px; padding:9px 11px; border-radius:7px; margin-bottom:14px; display:none; }
+  .login-help{ margin-top:18px; font-size:11.5px; color:var(--text-muted); line-height:1.5; text-align:center; }
+  .login-foot{ margin-top:auto; padding-top:26px; text-align:center; font-size:11px; color:var(--text-muted); letter-spacing:.02em; }
+  .login-foot b{ color:var(--navy); letter-spacing:.14em; } .login-foot b span{ color:var(--gold-bright); }
+  @media (max-width: 900px){
+    #loginScreen{ flex-direction:column; }
+    .login-hero{ flex:none; height:52vh; min-height:320px; }
+    .login-hero img{ width:100%; height:100%; max-width:none; object-fit:cover; object-position:center top; }
+    .login-side{ width:100%; padding:30px 22px 22px; box-shadow:none; }
+    .login-side::before{ display:none; }
+    .login-logo{ width:120px; }
   }
-  const vis = computeVisibleFolders();
-  const q = fmTreeFilter.trim().toLowerCase();
-  if(q){
-    const hits = foldersData.filter(f => vis.has(f.id) && f.name.toLowerCase().includes(q))
-      .map(f => ({ f, path: folderPath(f.id) })).sort((a, b) => a.path.localeCompare(b.path));
-    el.innerHTML = hits.length
-      ? hits.map(h => `<div class="fm-node ${h.f.id === fmActiveFolderId ? 'active' : ''}" onclick="openFmFolder('${h.f.id}')"><span class="fm-caret"></span>${FOLDER_SVG}<span class="fm-node-name" title="${escapeHtml(h.path)}">${escapeHtml(h.path)}</span></div>`).join('')
-      : '<div class="master-empty">No folders match.</div>';
-    return;
+  .auth-card{
+    width:100%; max-width:420px; background:var(--card); border-radius:16px;
+    padding:36px 32px; box-shadow:0 24px 60px -20px rgba(0,0,0,.5);
   }
-  const level = (parentId, depth) => childFolders(parentId).filter(f => vis.has(f.id)).map(f => {
-    const kids = childFolders(f.id).filter(c => vis.has(c.id));
-    const open = fmExpanded.has(f.id);
-    const dim = !canAccessFolder(f.id);
-    return `<div class="fm-node ${f.id === fmActiveFolderId ? 'active' : ''} ${dim ? 'dim' : ''}" style="padding-left:${8 + depth * 16}px;" onclick="openFmFolder('${f.id}')">
-        <span class="fm-caret" onclick="event.stopPropagation(); toggleFmNode('${f.id}')">${kids.length ? (open ? '&#9662;' : '&#9656;') : ''}</span>${FOLDER_SVG}<span class="fm-node-name">${escapeHtml(f.name)}</span>
-      </div>` + (open ? level(f.id, depth + 1) : '');
-  }).join('');
-  el.innerHTML = level(null, 0) || `<div class="master-empty">You don't have access to any folders yet.</div>`;
-}
-function toggleFmNode(id){ if(fmExpanded.has(id)) fmExpanded.delete(id); else fmExpanded.add(id); renderFmTree(); }
-function onFmTreeFilter(v){ fmTreeFilter = v; renderFmTree(); }
-
-function openFmFolder(id, opts){
-  opts = opts || {};
-  if(!foldersById.has(id)){
-    if(!foldersLoaded){ fmPendingFolderId = id; showFilesView(); fmHistory(opts, { folder: id }, '#folder=' + encodeURIComponent(id)); } // open once folders load
-    return;
+  .auth-brand{display:flex; align-items:center; gap:10px; margin-bottom:22px;}
+  .auth-mark{
+    width:38px; height:38px; border-radius:8px; background:var(--navy);
+    display:flex; align-items:center; justify-content:center; color:var(--gold-bright);
+    font-family:var(--display); font-weight:700; font-size:15px; flex:none;
+    border:1px solid var(--navy-soft);
   }
-  fmSearchState = null; fmLinksPanel = null; fmShowAllDocs = false;
-  fmActiveFolderId = id;
-  folderChain(id).slice(0, -1).forEach(a => fmExpanded.add(a.id));
-  if(fmFolderDocsUnsub){ fmFolderDocsUnsub(); fmFolderDocsUnsub = null; }
-  fmFolderDocs = null;
-  if(canAccessFolder(id)){
-    fmFolderDocsUnsub = db.collection('documents').where('folderId', '==', id).onSnapshot(snap => {
-      if(fmActiveFolderId !== id) return;
-      fmFolderDocs = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => tsMs(b.updatedAt) - tsMs(a.updatedAt));
-      renderFmMain();
-    }, err => { console.error('folder documents listener:', err); fmFolderDocs = []; renderFmMain(); });
-  } else {
-    fmFolderDocs = [];
+  .auth-brand-text{line-height:1.2;}
+  .auth-brand-text b{font-family:var(--display); font-size:16px; color:var(--navy);}
+  .auth-brand-text span{display:block; font-size:11.5px; color:var(--text-muted); letter-spacing:.03em;}
+  .auth-tabs{display:flex; gap:4px; background:var(--bg); padding:4px; border-radius:9px; margin-bottom:22px;}
+  .auth-tab{flex:1; text-align:center; padding:9px 0; border:none; background:transparent; border-radius:6px; font-size:13.5px; font-weight:600; color:var(--text-muted);}
+  .auth-tab.active{background:var(--card); color:var(--navy); box-shadow:var(--shadow);}
+  .field{margin-bottom:14px;}
+  .field label{display:block; font-size:12.5px; font-weight:600; color:var(--text-muted); margin-bottom:5px;}
+  .field input, .field select, .field textarea{
+    width:100%; padding:10px 12px; border:1px solid var(--border); border-radius:8px;
+    font-size:14px; background:#fff; color:var(--text);
   }
-  if(!opts.noSwitch) showFilesView();
-  fmHistory(opts, { folder: id }, '#folder=' + encodeURIComponent(id));
-  renderFmTree(); renderFmLinksPanel(); renderFmMain();
-}
-// Files > All Documents — the full documents table (formerly its own page)
-function openFmAllDocs(opts){
-  fmSearchState = null; fmActiveFolderId = null; fmLinksPanel = null; fmShowAllDocs = true; fmPendingFolderId = null;
-  if(fmFolderDocsUnsub){ fmFolderDocsUnsub(); fmFolderDocsUnsub = null; }
-  fmFolderDocs = null;
-  showFilesView();
-  fmHistory(opts, { view: 'filesView', alldocs: true }, '#alldocs');
-  renderFmTree(); renderFmLinksPanel(); renderFmMain();
-}
-function openFmDashboard(opts){
-  fmSearchState = null; fmActiveFolderId = null; fmLinksPanel = null; fmShowAllDocs = false; fmPendingFolderId = null;
-  if(fmFolderDocsUnsub){ fmFolderDocsUnsub(); fmFolderDocsUnsub = null; }
-  fmFolderDocs = null;
-  showFilesView();
-  fmHistory(opts, { view: 'filesView' }, '#filesView');
-  renderFmTree(); renderFmLinksPanel(); renderFmMain();
-}
-
-/* ============================================================
-   FILES VIEW — right pane
-============================================================ */
-function renderFmMain(){
-  const el = document.getElementById('fmMain');
-  if(!el || !currentUser) return;
-  const docsPanel = document.getElementById('fmDocsPanel');
-  const allNode = document.getElementById('fmAllDocsNode');
-  if(docsPanel) docsPanel.classList.toggle('hidden', !fmShowAllDocs);
-  if(allNode) allNode.classList.toggle('active', fmShowAllDocs);
-  el.classList.toggle('hidden', fmShowAllDocs);
-  if(fmShowAllDocs){ renderDocsTable(); return; }
-  if(fmSearchState) return renderFmSearchResults(el);
-  if(fmActiveFolderId && foldersById.has(fmActiveFolderId)) return renderFmFolder(el);
-  renderFmDashboard(el);
-}
-
-// --- Knowledge Management dashboard ---
-function stepIsMine(v){
-  return (v.steps || []).some(s => s.stage === v.currentStage && s.decision === 'pending' && isStepAssignedToMe(s));
-}
-function kmBuckets(){
-  const me = currentUser.uid;
-  const all = [...queueMap.values()].filter(v => canAccessDoc({ folderId: v.docFolderId, createdBy: v.uploadedBy }))
-    .filter(v => !fmOverdueOnly || isOverdue(v));
-  // Pending Review / Approval = items you can act on: assigned to you, or (Admin) anyone's
-  const actionable = new Set(myActionableVersions().map(v => v.id));
-  return [
-    { key: 'myReview',     label: 'My files under Review',      items: all.filter(v => v.uploadedBy === me && v.status === 'pending_review') },
-    { key: 'myApproval',   label: 'My files awaiting Approval',  items: all.filter(v => v.uploadedBy === me && v.status === 'pending_approval') },
-    { key: 'pendReview',   label: 'Pending Review',              items: all.filter(v => v.status === 'pending_review' && actionable.has(v.id)), act: true },
-    { key: 'pendApproval', label: 'Pending Approval',            items: all.filter(v => v.status === 'pending_approval' && actionable.has(v.id)), act: true }
-  ];
-}
-function renderKmStats(){
-  const mine = myActionableVersions();
-  const overdue = mine.filter(isOverdue).length;
-  const published = allDocsSnapshot.filter(d => d.status === 'published' && canAccessDoc(d)).length;
-  return `<div class="stat-row km-stats">
-    <div class="stat-card accent-gold"><div class="num">${mine.length}</div><div class="lbl">Awaiting your action</div></div>
-    <div class="stat-card accent-red clickable ${fmOverdueOnly ? 'stat-active' : ''}" onclick="toggleKmOverdueOnly()" title="Show only overdue items"><div class="num">${overdue}</div><div class="lbl">Overdue (past TAT)${fmOverdueOnly ? ' &middot; showing only these' : ''}</div></div>
-    <div class="stat-card accent-teal clickable" onclick="goToDocumentsFiltered('')" title="Open All Documents"><div class="num">${queueMap.size}</div><div class="lbl">Active in the workflow</div></div>
-    <div class="stat-card clickable" onclick="goToDocumentsFiltered('published')" title="Open All Documents &mdash; Published"><div class="num">${published}</div><div class="lbl">Published documents</div></div>
-  </div>`;
-}
-function toggleKmOverdueOnly(){ fmOverdueOnly = !fmOverdueOnly; renderFmMain(); }
-function renderFmDashboard(el){
-  const buckets = kmBuckets();
-  const allOpen = buckets.every(b => fmKmOpen.has(b.key));
-  el.innerHTML = `
-    ${renderKmStats()}
-    <div class="fm-section-head">
-      <h3>Knowledge Management</h3>
-      <button class="fm-link" onclick="toggleKmAll()">${allOpen ? 'Collapse All &minus;' : 'Expand All +'}</button>
-    </div>
-    ${fmOverdueOnly ? `<div class="km-filter-note">Showing overdue items only. <button class="fm-link" onclick="toggleKmOverdueOnly()">Show all</button></div>` : ''}
-    ${buckets.map(b => {
-      const open = fmKmOpen.has(b.key);
-      return `<div class="km-row" onclick="toggleKm('${b.key}')">${FOLDER_SVG_LG}<span class="km-label">${b.label}</span><span class="km-count">${b.items.length}</span><span class="km-toggle">${open ? '&minus;' : '+'}</span></div>` +
-        (open ? `<div class="km-body">${kmItemsTable(b.items, b.act)}</div>` : '');
-    }).join('')}`;
-}
-function kmItemsTable(items, withActions){
-  if(!items.length) return '<div class="fm-empty-note">Nothing here right now.</div>';
-  const sorted = [...items].sort((a, b) => stageStartMs(a) - stageStartMs(b));
-  const assignee = s => s.uid ? userName(s.uid) : (ROLE_LABELS[s.role] || s.role);
-  return `<table class="fm-table"><thead><tr><th>Drawing No.</th><th>Title</th><th>Folder</th><th>Uploaded By</th><th>Waiting</th>${withActions ? '<th></th>' : '<th>With</th>'}</tr></thead><tbody>
-    ${sorted.map(v => {
-      const pending = (v.steps || []).filter(s => s.stage === v.currentStage && s.decision === 'pending');
-      const step = withActions ? myActionStep(v) : null;
-      const onBehalf = step && !isStepAssignedToMe(step);
-      const maxStage = Math.max(...(v.steps || []).map(s => s.stage));
-      const chips = (v.steps || []).map(s => {
-        let cls = 'pending';
-        if(s.decision === 'approved') cls = 'approved';
-        else if(s.decision === 'rejected') cls = 'rejected';
-        else if(s.stage === v.currentStage) cls = 'active-pending';
-        return `<span class="step-chip ${cls}">${escapeHtml(s.label)}</span>`;
-      }).join('');
-      return `<tr onclick="openDocumentDetail('${v.docId}')">
-        <td><span class="drawing-code">${escapeHtml(v.docDrawingNumber || '—')}</span></td>
-        <td>${escapeHtml(v.docTitle || '—')}${isOverdue(v) ? ' <span class="overdue-tag">Overdue</span>' : ''}
-          ${withActions && step ? `<div class="km-step">Your step: <b>${escapeHtml(step.label)}</b>${onBehalf ? ` &middot; on behalf of ${escapeHtml(assignee(step))}` : ''}</div>` : ''}
-          <div class="step-chip-row" style="margin-top:5px;">${chips}</div></td>
-        <td>${escapeHtml(v.docFolderId ? folderPath(v.docFolderId) : '—')}</td>
-        <td>${escapeHtml(v.uploadedByName || '—')}</td>
-        <td>${timeAgoMs(stageStartMs(v))}</td>
-        ${withActions && step ? `<td onclick="event.stopPropagation();"><div class="km-actions">
-            <button class="btn btn-teal btn-sm" onclick="openDecisionModal('${v.docId}','${v.id}','${step.key}','approved','${escapeJs(step.label)}',${step.stage === maxStage})">Approve</button>
-            <button class="btn btn-red btn-sm" onclick="openDecisionModal('${v.docId}','${v.id}','${step.key}','rejected','${escapeJs(step.label)}',${step.stage === maxStage})">Reject</button>
-          </div></td>`
-          : `<td>${escapeHtml(pending.map(assignee).join(', ') || '—')}</td>`}
-      </tr>`;
-    }).join('')}</tbody></table>`;
-}
-function toggleKm(key){ if(fmKmOpen.has(key)) fmKmOpen.delete(key); else fmKmOpen.add(key); renderFmMain(); }
-function toggleKmAll(){
-  const keys = ['myReview', 'myApproval', 'pendReview', 'pendApproval'];
-  const allOpen = keys.every(k => fmKmOpen.has(k));
-  fmKmOpen = allOpen ? new Set() : new Set(keys);
-  renderFmMain();
-}
-
-// --- Folder page ---
-function renderFmFolder(el){
-  const id = fmActiveFolderId;
-  const f = foldersById.get(id);
-  const chain = folderChain(id);
-  const access = canAccessFolder(id);
-  const restricted = isFolderRestricted(id);
-  const wf = folderWorkflowSource(id);
-  const vis = computeVisibleFolders();
-  const subs = childFolders(id).filter(c => vis.has(c.id));
-  const isQuick = myPrefs.quickLinks.includes(id);
-  const isSub = (f.subscribers || []).includes(currentUser.uid);
-
-  const crumbs = `<a onclick="openFmDashboard()">Home</a> / ` + chain.map(c => c.id === id ? `<b>${escapeHtml(c.name)}</b>` : `<a onclick="openFmFolder('${c.id}')">${escapeHtml(c.name)}</a>`).join(' / ');
-  const wfText = wf
-    ? `${(wf.reviewers || []).length} reviewer(s) &rarr; ${(wf.approvers || []).length} approver(s)${wf.id !== id ? ` <span class="fm-muted">(inherited from ${escapeHtml(folderPath(wf.id))})</span>` : ''}`
-    : 'Document Category workflow';
-  const actionLinks = `<div class="fm-actions-links">
-      ${!fmIsAdmin() && canCreateSubfolderIn(id) ? `<a onclick="openCreateFolderModal('${id}')">New Subfolder</a><span class="sep">|</span>` : ''}
-      ${access && canImportOldDocs() ? `<a onclick="goImportToFolder('${id}')">Import Old Files</a><span class="sep">|</span>` : ''}
-      ${fmIsAdmin() ? `<a onclick="openFolderPermModal('${id}')">Permissions</a><span class="sep">|</span>
-      <a onclick="openCreateFolderModal('${id}')">New Subfolder</a><span class="sep">|</span>
-      <a class="danger" onclick="deleteFolder('${id}')">Delete Folder</a><span class="sep">|</span>` : ''}
-      <a onclick="toggleQuickLink('${id}')">${isQuick ? '&#9733; Remove Quick Link' : '&#9734; Add to Quick Links'}</a>
-    </div>`;
-
-  let filesHtml;
-  if(!access){
-    filesHtml = `<div class="fm-empty-note">You don't have access to the files in this folder. Ask an Admin to add you under Permissions.</div>`;
-  } else if(fmFolderDocs === null){
-    filesHtml = `<div class="fm-empty-note">Loading files&hellip;</div>`;
-  } else if(fmFolderDocs.length === 0){
-    filesHtml = `<div class="fm-empty-note">No files in this folder yet.${canUploadToFolder(id) ? ` Click <b>+ Upload</b> to add one.` : ''}</div>`;
-  } else {
-    filesHtml = `<table class="fm-table"><thead><tr><th>Drawing No.</th><th>Title</th><th>File</th><th>Version</th><th>Status</th><th>Uploaded By</th><th>Updated</th><th></th></tr></thead><tbody>
-      ${fmFolderDocs.map(d => `<tr onclick="openDocumentDetail('${d.id}')">
-        <td><span class="drawing-code">${escapeHtml(d.drawingNumber || '—')}</span></td>
-        <td>${escapeHtml(d.title || '—')}</td>
-        <td class="fm-file-cell">${escapeHtml(d.currentFileName || '—')}</td>
-        <td>v${d.currentVersionNo || 1}${d.currentRevision ? ` <span class="fm-muted">${escapeHtml(d.currentRevision)}</span>` : ''}</td>
-        <td><span class="badge st-${d.status}"><span class="dot"></span>${escapeHtml(STATUS_LABELS[d.status] || d.status)}</span></td>
-        <td>${escapeHtml(d.createdByName || '—')}</td>
-        <td>${timeAgo(d.updatedAt)}</td>
-        <td style="text-align:right;">${d.currentFileURL ? `<a class="fm-open" href="${escapeHtml(d.currentFileURL)}" target="_blank" rel="noopener" onclick="event.stopPropagation();">Open &#8599;</a>` : ''}</td>
-      </tr>`).join('')}</tbody></table>`;
+  .field input:focus, .field select:focus, .field textarea:focus{border-color:var(--teal);}
+  .btn{
+    border:none; border-radius:8px; padding:11px 18px; font-size:14px; font-weight:600;
+    display:inline-flex; align-items:center; justify-content:center; gap:7px; white-space:nowrap;
+    transition:filter .12s ease, transform .05s ease;
   }
+  .btn:active{transform:translateY(1px);}
+  .btn-primary{background:var(--navy); color:#fff; width:100%;}
+  .btn-primary:hover{filter:brightness(1.15);}
+  .btn-teal{background:var(--teal); color:#fff;}
+  .btn-teal:hover{filter:brightness(1.1);}
+  .btn-red{background:var(--red); color:#fff;}
+  .btn-red:hover{filter:brightness(1.1);}
+  .btn-ghost{background:transparent; color:var(--navy); border:1px solid var(--border);}
+  .btn-ghost:hover{background:var(--bg);}
+  .btn-gold{background:var(--gold-bright); color:#fff;}
+  .btn:disabled{opacity:.55; cursor:not-allowed;}
+  .auth-error{background:var(--red-soft); color:var(--red); font-size:12.5px; padding:9px 11px; border-radius:7px; margin-bottom:14px; display:none;}
+  .auth-hint{margin-top:16px; font-size:11.5px; color:var(--text-muted); line-height:1.5;}
 
-  el.innerHTML = `
-    <div class="fm-crumb">${crumbs}</div>
-    <div class="fm-folder-head">
-      ${FOLDER_SVG_LG}
-      <h3>${escapeHtml(folderPath(id))}</h3>
-      <div class="fm-folder-btns">
-        ${fmIsAdmin() ? `<button class="btn btn-orange btn-sm" onclick="openFolderPropsModal('${id}')">+ Properties</button>` : ''}
-        <button class="btn ${isSub ? 'btn-outline-orange' : 'btn-orange'} btn-sm" onclick="toggleSubscribe('${id}')">${isSub ? '&#10003; Subscribed' : '&#8801; Subscribe'}</button>
-        ${canUploadToFolder(id) ? `<button class="btn btn-orange btn-sm" onclick="goUploadToFolder('${id}')">+ Upload</button>` : ''}
+  /* ---------- App shell ---------- */
+  #appShell{display:none; min-height:100vh;}
+  #appShell.active{display:flex;}
+  .topbar{
+    position:fixed; top:0; left:0; right:0; height:58px; background:var(--navy); z-index:40;
+    display:flex; align-items:center; justify-content:space-between; padding:0 18px 0 16px;
+    border-bottom:1px solid var(--navy-soft);
+  }
+  .topbar-left{display:flex; align-items:center; gap:10px;}
+  .topbar-right{display:flex; align-items:center; gap:14px;}
+  .top-title{color:#fff; font-family:var(--display); font-weight:600; font-size:15px;}
+  .top-title small{display:block; font-size:10px; font-weight:500; color:#9AA7C2; letter-spacing:.05em; font-family:var(--body);}
+  .icon-btn{
+    width:34px; height:34px; border-radius:8px; border:none; background:var(--navy-soft); color:#EAF0FF;
+    display:flex; align-items:center; justify-content:center; position:relative; font-size:16px;
+  }
+  .icon-btn:hover{background:#3a4a6b;}
+  .notif-dot{
+    position:absolute; top:-3px; right:-3px; min-width:16px; height:16px; padding:0 4px; border-radius:8px;
+    background:var(--gold-bright); color:#fff; font-size:9.5px; font-weight:700; display:flex; align-items:center; justify-content:center;
+  }
+  .user-chip{display:flex; align-items:center; gap:9px; padding:5px 10px 5px 5px; background:var(--navy-soft); border-radius:20px;}
+  .user-avatar{
+    width:26px; height:26px; border-radius:50%; background:var(--gold-bright); color:#fff;
+    font-weight:700; font-size:11.5px; display:flex; align-items:center; justify-content:center; flex:none;
+  }
+  .user-meta{line-height:1.15;}
+  .user-meta b{display:block; font-size:12px; color:#fff; font-weight:600;}
+  .user-meta span{font-size:10px; color:#AEB9D1;}
+
+  .sidebar{
+    position:fixed; top:58px; bottom:0; left:0; width:212px; background:#fff; border-right:1px solid var(--border);
+    padding:16px 12px; overflow-y:auto; z-index:30;
+  }
+  .nav-group-label{font-size:10.5px; text-transform:uppercase; letter-spacing:.07em; color:var(--text-muted); font-weight:700; margin:14px 8px 8px;}
+  .nav-item{
+    display:flex; align-items:center; gap:10px; width:100%; text-align:left; padding:9px 10px; border-radius:8px;
+    border:none; background:transparent; color:#3E4657; font-size:13.5px; font-weight:600; margin-bottom:2px;
+  }
+  .nav-item .ic{width:18px; text-align:center; font-size:14px;}
+  .nav-item:hover{background:var(--bg);}
+  .nav-item.active{background:var(--teal-soft); color:var(--teal);}
+  .nav-badge{margin-left:auto; background:var(--gold-bright); color:#fff; font-size:10px; font-weight:700; padding:1px 7px; border-radius:9px;}
+
+  .main{margin-left:212px; margin-top:58px; padding:26px 30px 60px; width:calc(100% - 212px); min-height:calc(100vh - 58px);}
+  .view{display:none;}
+  .view.active{display:block;}
+  .view-head{display:flex; align-items:baseline; justify-content:space-between; margin-bottom:4px; flex-wrap:wrap; gap:10px;}
+  .view-head h2{font-size:21px;}
+  .picker-bar{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin:12px 0 16px; padding:14px 18px;}
+  .picker-bar label{font-size:13px; font-weight:600; color:var(--text); min-width:120px;}
+  .picker-bar select{width:340px; max-width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:7px; font-size:13px; background:#fff;}
+  .subview-empty{font-size:13px; color:var(--text-muted); padding:30px 4px;}
+  .view .view > .view-head h2{font-size:17px;}
+  .view-sub{color:var(--text-muted); font-size:13px; margin:4px 0 22px;}
+
+  .stat-row{display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-bottom:24px;}
+  .stat-card{background:var(--card); border:1px solid var(--border); border-radius:var(--radius); padding:15px 16px; box-shadow:var(--shadow);}
+  .stat-card.clickable{cursor:pointer; transition:transform .08s ease, box-shadow .08s ease;}
+  .stat-card.clickable:hover{transform:translateY(-1px); box-shadow:0 4px 14px -6px rgba(20,26,41,.25);}
+  .stat-card.stat-active{border-color:var(--red); background:var(--red-soft);}
+  .stat-card .num{font-family:var(--display); font-size:24px; font-weight:700; color:var(--navy);}
+  .stat-card .lbl{font-size:12px; color:var(--text-muted); margin-top:2px;}
+  .stat-card.accent-gold .num{color:var(--gold);}
+  .stat-card.accent-teal .num{color:var(--teal);}
+  .stat-card.accent-red .num{color:var(--red);}
+
+  .master-card{background:var(--card); border:1px solid var(--border); border-radius:var(--radius); box-shadow:var(--shadow); padding:16px; display:flex; flex-direction:column;}
+  .master-card h4{font-size:14px; margin-bottom:10px;}
+  .master-add-row{display:flex; gap:6px; margin-bottom:12px;}
+  .master-add-row input{flex:1; padding:8px 10px; border:1px solid var(--border); border-radius:7px; font-size:13px;}
+  .master-list{display:flex; flex-direction:column; gap:6px; max-height:260px; overflow-y:auto;}
+  .master-item{display:flex; align-items:center; justify-content:space-between; background:var(--bg); padding:7px 10px; border-radius:7px; font-size:13px;}
+  .master-item button{border:none; background:transparent; color:var(--red); font-size:15px; line-height:1; padding:2px 4px; border-radius:5px;}
+  .master-item button:hover{background:var(--red-soft);}
+  .master-empty{font-size:12.5px; color:var(--text-muted); text-align:center; padding:14px 4px;}
+  .dual-listbox{display:flex; align-items:stretch; gap:10px;}
+  .dual-listbox-col{flex:1; display:flex; flex-direction:column; min-width:0;}
+  .dual-listbox-col label{font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--text-muted); font-weight:700; margin-bottom:5px;}
+  .dual-listbox select{flex:1; min-height:150px; border:1px solid var(--border); border-radius:7px; padding:6px; font-size:13px; font-family:var(--body);}
+  .dual-listbox select option{padding:4px 6px; border-radius:4px;}
+  .dual-listbox-buttons{display:flex; flex-direction:column; justify-content:center; gap:8px;}
+  .dual-listbox-buttons button{width:36px; height:32px; border:1px solid var(--border); background:var(--card); border-radius:7px; font-weight:700; cursor:pointer; color:var(--navy);}
+  .dual-listbox-buttons button:hover{background:var(--bg);}
+  .master-row-actions{display:flex; gap:2px; flex:none;}
+  .icon-btn-sm{width:24px; height:24px; border:none; background:transparent; border-radius:5px; font-size:12px; color:var(--text-muted); cursor:pointer;}
+  .icon-btn-sm:hover{background:var(--border); color:var(--navy);}
+  .icon-btn-sm:disabled{opacity:.3; cursor:not-allowed;}
+  .icon-btn-sm:disabled:hover{background:transparent;}
+  .master-inuse-tag{font-size:9px; background:var(--gold-soft); color:var(--gold); padding:1px 7px; border-radius:8px; font-weight:700; margin-left:6px; letter-spacing:.03em;}
+  .master-builtin-tag{font-size:9px; background:var(--teal-soft); color:var(--teal); padding:1px 7px; border-radius:8px; font-weight:700; letter-spacing:.03em;}
+  .master-item-editing{gap:6px;}
+  .master-item-editing input{flex:1; padding:6px 9px; border:1px solid var(--teal); border-radius:6px; font-size:13px;}
+  .workflow-stage-block{margin-bottom:18px; padding-bottom:16px; border-bottom:1px solid var(--border);}
+  .workflow-stage-block:last-of-type{border-bottom:none; margin-bottom:8px;}
+  .workflow-stage-block h4{font-size:13.5px; margin-bottom:9px; color:var(--navy);}
+  .workflow-add-block h4{font-size:11.5px; color:var(--text-muted); margin-bottom:9px; text-transform:uppercase; letter-spacing:.06em; font-weight:700;}
+  .workflow-add-row{display:flex; gap:8px; flex-wrap:wrap;}
+  .workflow-add-row input, .workflow-add-row select{padding:9px 11px; border:1px solid var(--border); border-radius:7px; font-size:13px;}
+  .workflow-add-row input{flex:1; min-width:200px;}
+  .status-edit-row{display:flex; align-items:center; gap:12px; padding:11px 0; border-bottom:1px solid var(--border);}
+  .status-edit-row:last-child{border-bottom:none;}
+  .status-key{font-family:var(--mono); font-size:10.5px; color:var(--text-muted); width:150px; flex:none;}
+  .status-edit-row input{flex:1; padding:9px 11px; border:1px solid var(--border); border-radius:7px; font-size:13px; max-width:320px;}
+  .master-item-wrap{margin-bottom:6px;}
+  .master-chevron{font-size:9px; color:var(--text-muted); width:10px; display:inline-block;}
+  .master-subcount{background:var(--border); color:var(--text-muted); font-size:10px; font-weight:700; padding:1px 6px; border-radius:8px;}
+  .master-sublist{margin:4px 0 2px 22px; padding-left:10px; border-left:2px solid var(--border); display:flex; flex-direction:column; gap:5px;}
+  .master-subitem{background:#fff; border:1px solid var(--border); font-size:12px;}
+  .master-sub-add-row input{padding:6px 9px; font-size:12px;}
+  .master-sub-add-row button{padding:6px 10px; font-size:12px;}
+
+  .card{background:var(--card); border:1px solid var(--border); border-radius:var(--radius); box-shadow:var(--shadow);}
+  .panel{padding:22px;}
+  .doc-filter-row{display:flex; gap:16px; flex-wrap:wrap; align-items:flex-end;}
+  .doc-filter-row .field{min-width:180px;}
+
+  /* ---------- Upload form ---------- */
+  .upload-grid{display:grid; grid-template-columns:1fr 1fr; gap:16px 18px; max-width:760px;}
+  .upload-grid .full{grid-column:1 / -1;}
+  .dropzone{
+    display:block;
+    grid-column:1/-1; border:1.5px dashed var(--border); border-radius:10px; padding:26px; text-align:center;
+    background:#FAFBFC; color:var(--text-muted); font-size:13.5px; cursor:pointer;
+  }
+  .dropzone.drag{border-color:var(--teal); background:var(--teal-soft); color:var(--teal);}
+  .dropzone strong{color:var(--navy);}
+  .filepill{display:inline-flex; align-items:center; gap:8px; background:var(--teal-soft); color:var(--teal); padding:6px 12px; border-radius:20px; font-size:12.5px; font-weight:600; margin-top:10px; font-family:var(--mono);}
+  .progress-wrap{grid-column:1/-1; height:8px; background:var(--border); border-radius:6px; overflow:hidden; display:none;}
+  .progress-bar{height:100%; width:0%; background:var(--teal); transition:width .15s ease;}
+
+  /* ---------- Queue cards ---------- */
+  .queue-list{display:flex; flex-direction:column; gap:12px;}
+  .queue-card{background:var(--card); border:1px solid var(--border); border-radius:var(--radius); box-shadow:var(--shadow); padding:16px 18px; display:flex; align-items:center; gap:16px;}
+  .queue-card.overdue{border-left:3px solid var(--red);}
+  .queue-main{flex:1; min-width:0;}
+  .queue-title-row{display:flex; align-items:center; gap:10px; flex-wrap:wrap;}
+  .queue-title-row h4{font-size:14.5px; color:var(--navy);}
+  .drawing-code{font-family:var(--mono); font-size:11.5px; background:var(--bg); color:var(--navy-soft); padding:2px 7px; border-radius:5px; font-weight:600;}
+  .queue-meta{font-size:12px; color:var(--text-muted); margin-top:4px;}
+  .queue-meta b{color:var(--text);}
+  .overdue-tag{color:var(--red); font-weight:700;}
+  .step-chip-row{display:flex; gap:6px; margin-top:9px; flex-wrap:wrap;}
+  .queue-actions{display:flex; gap:8px; flex:none;}
+
+  .step-chip{
+    font-size:10.5px; font-weight:700; padding:3px 9px; border-radius:20px; letter-spacing:.02em;
+    display:inline-flex; align-items:center; gap:4px;
+  }
+  .step-chip.pending{background:#EEF0F4; color:#7A8394;}
+  .step-chip.active-pending{background:var(--gold-soft); color:var(--gold);}
+  .step-chip.approved{background:var(--teal-soft); color:var(--teal);}
+  .step-chip.rejected{background:var(--red-soft); color:var(--red);}
+
+  .empty-state{padding:50px 20px; text-align:center; color:var(--text-muted);}
+  .empty-state .ic{font-size:34px; margin-bottom:10px;}
+  .empty-state b{color:var(--navy); display:block; margin-bottom:4px; font-family:var(--display); font-size:15px;}
+
+  /* ---------- Documents table ---------- */
+  table{width:100%; border-collapse:collapse;}
+  thead th{
+    text-align:left; font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--text-muted);
+    padding:11px 14px; border-bottom:1px solid var(--border); background:#FAFBFC;
+  }
+  tbody td{padding:12px 14px; border-bottom:1px solid var(--border); font-size:13px; vertical-align:middle;}
+  tbody tr{cursor:pointer;}
+  tbody tr:hover{background:#FAFBFC;}
+  .badge{display:inline-flex; align-items:center; gap:5px; font-size:11px; font-weight:700; padding:4px 10px; border-radius:20px;}
+  .badge .dot{width:6px; height:6px; border-radius:50%;}
+  .badge.st-pending_review{background:var(--teal-soft); color:var(--teal);}
+  .badge.st-pending_review .dot{background:var(--teal);}
+  .badge.st-pending_approval{background:var(--gold-soft); color:var(--gold);}
+  .badge.st-pending_approval .dot{background:var(--gold-bright);}
+  .badge.st-approved{background:#E7F0E8; color:#2F6B3A;}
+  .badge.st-approved .dot{background:#3F8A4C;}
+  .badge.st-published{background:var(--navy); color:#fff;}
+  .badge.st-published .dot{background:var(--gold-bright);}
+  .badge.st-rejected{background:var(--red-soft); color:var(--red);}
+  .badge.st-rejected .dot{background:var(--red);}
+
+  /* ---------- Modal ---------- */
+  .modal-overlay{
+    position:fixed; inset:0; background:rgba(15,20,32,.55); display:none; align-items:flex-start; justify-content:center;
+    z-index:100; padding:40px 20px; overflow-y:auto;
+  }
+  .modal-overlay.active{display:flex;}
+  .modal{background:#fff; border-radius:14px; width:100%; max-width:560px; box-shadow:0 30px 70px -20px rgba(0,0,0,.4); animation:pop .16s ease;}
+  .modal.wide{max-width:760px;}
+  .cfg-tabs-card{padding:0; margin-bottom:16px; overflow:hidden;}
+  .cfg-tabs{display:flex; border-bottom:1px solid var(--border); background:var(--bg);}
+  .cfg-tab{border:0; background:none; padding:13px 22px; font-weight:700; font-size:14px; color:var(--text-muted); cursor:pointer; border-bottom:3px solid transparent; margin-bottom:-1px; width:auto;}
+  .cfg-tab:hover{color:var(--navy, #1F3A68);}
+  .cfg-tab.active{color:var(--navy, #1F3A68); border-bottom-color:var(--gold-bright, #E8892B); background:#fff;}
+  .cfg-pills{display:flex; flex-wrap:wrap; gap:8px; padding:14px 18px;}
+  .cfg-pill{border:1px solid var(--border); background:#fff; border-radius:20px; padding:7px 16px; font-size:13px; font-weight:600; color:var(--text); cursor:pointer; width:auto;}
+  .cfg-pill:hover{border-color:var(--gold-bright, #E8892B); color:var(--gold, #B85A10);}
+  .cfg-pill.active{background:var(--navy, #1F3A68); border-color:var(--navy, #1F3A68); color:#fff;}
+  .multi-up-table{width:100%; border-collapse:collapse; font-size:12.5px;} .multi-up-table th{position:sticky; top:0; background:var(--bg); text-align:left; padding:6px 8px; font-size:11px; text-transform:uppercase; color:var(--text-muted);} .multi-up-table td{padding:4px 8px; border-top:1px solid var(--border); vertical-align:middle;} .multi-up-table input{padding:5px 8px; font-size:12.5px; margin:0;}
+  .im-check{display:flex; gap:8px; align-items:center; font-size:13px; margin-top:8px; cursor:pointer;}
+  .im-check input{width:auto; margin:0;}
+  .im-st{font-size:12.5px;} .im-st.ok{color:var(--teal, #12806A); font-weight:600;} .im-st.err{color:var(--red);} .im-st.skip{color:var(--text-muted);} .im-st.run{color:var(--gold, #B85A10); font-weight:600;}
+  .modal.nudge{animation:nudge .28s ease;}
+  @keyframes nudge{0%,100%{transform:scale(1);}40%{transform:scale(1.015);}70%{transform:scale(.995);}}
+  @keyframes pop{from{opacity:0; transform:translateY(8px) scale(.98);} to{opacity:1; transform:translateY(0) scale(1);}}
+  .modal-head{display:flex; align-items:center; justify-content:space-between; padding:18px 22px; border-bottom:1px solid var(--border);}
+  .modal-head h3{font-size:16px;}
+  .modal-close{border:none; background:transparent; font-size:18px; color:var(--text-muted); width:30px; height:30px; border-radius:7px;}
+  .modal-close:hover{background:var(--bg);}
+  .modal-body{padding:22px; max-height:70vh; overflow-y:auto;}
+  .modal-foot{padding:16px 22px; border-top:1px solid var(--border); display:flex; justify-content:flex-end; gap:10px;}
+
+  /* ---------- Detail modal: timeline & meta ---------- */
+  .detail-meta-grid{display:grid; grid-template-columns:1fr 1fr; gap:10px 20px; margin-bottom:18px; font-size:13px;}
+  .detail-meta-grid div span{display:block; font-size:10.5px; color:var(--text-muted); text-transform:uppercase; letter-spacing:.05em; margin-bottom:2px;}
+  .stage-track{display:flex; align-items:flex-start; gap:0; margin:20px 0 22px;}
+  .stage-node{flex:1; text-align:center; position:relative;}
+  .stage-node .circle{
+    width:30px; height:30px; border-radius:50%; margin:0 auto 6px; display:flex; align-items:center; justify-content:center;
+    font-size:13px; font-weight:700; border:2px solid var(--border); background:#fff; color:var(--text-muted); position:relative; z-index:2;
+  }
+  .stage-node.done .circle{background:var(--teal); border-color:var(--teal); color:#fff;}
+  .stage-node.active .circle{background:var(--gold-soft); border-color:var(--gold-bright); color:var(--gold);}
+  .stage-node.rejected .circle{background:var(--red); border-color:var(--red); color:#fff;}
+  .stage-node .line{position:absolute; top:15px; left:-50%; width:100%; height:2px; background:var(--border); z-index:1;}
+  .stage-node:first-child .line{display:none;}
+  .stage-node.done .line, .stage-node.active .line{background:var(--teal);}
+  .stage-node .lbl{font-size:10.5px; font-weight:600; color:var(--text-muted); line-height:1.3; padding:0 4px;}
+  .stage-node.done .lbl, .stage-node.active .lbl{color:var(--navy);}
+
+  .stamp{
+    display:inline-flex; flex-direction:column; align-items:center; justify-content:center; gap:2px;
+    border:2.5px solid currentColor; border-radius:8px; padding:6px 14px; transform:rotate(-6deg);
+    font-family:var(--display); text-transform:uppercase; letter-spacing:.08em; font-size:11px; font-weight:700;
+    opacity:.9;
+  }
+  .stamp.stamp-teal{color:var(--teal);}
+  .stamp.stamp-red{color:var(--red);}
+  .stamp.stamp-navy{color:var(--navy);}
+  .stamp small{font-family:var(--mono); font-size:8.5px; letter-spacing:.02em; font-weight:600; text-transform:none;}
+
+  .step-row{display:flex; align-items:flex-start; gap:12px; padding:12px 0; border-bottom:1px solid var(--border);}
+  .step-row:last-child{border-bottom:none;}
+  .step-status-ic{
+    width:26px; height:26px; border-radius:50%; flex:none; display:flex; align-items:center; justify-content:center;
+    font-size:12px; font-weight:700; margin-top:2px;
+  }
+  .step-row.pending .step-status-ic{background:#EEF0F4; color:#9098A8;}
+  .step-row.active .step-status-ic{background:var(--gold-soft); color:var(--gold);}
+  .step-row.approved .step-status-ic{background:var(--teal-soft); color:var(--teal);}
+  .step-row.rejected .step-status-ic{background:var(--red-soft); color:var(--red);}
+  .step-row-body{flex:1;}
+  .step-row-body .t{font-size:13.5px; font-weight:600; color:var(--navy);}
+  .step-row-body .m{font-size:12px; color:var(--text-muted); margin-top:2px;}
+  .step-row-body .remarks{font-size:12.5px; color:var(--text); background:var(--bg); padding:7px 10px; border-radius:7px; margin-top:6px;}
+  .step-row-actions{display:flex; gap:8px; margin-top:8px;}
+  .btn-sm{padding:7px 13px; font-size:12.5px; border-radius:7px;}
+
+  .hist-item{display:flex; gap:10px; padding:8px 0; font-size:12.5px; border-bottom:1px dashed var(--border);}
+  .hist-item:last-child{border-bottom:none;}
+  .hist-item .hdot{width:6px; height:6px; border-radius:50%; background:var(--teal); margin-top:6px; flex:none;}
+  .hist-item .htime{font-family:var(--mono); font-size:10.5px; color:var(--text-muted); white-space:nowrap;}
+
+  .toast-wrap{position:fixed; top:70px; right:20px; z-index:200; display:flex; flex-direction:column; gap:8px;}
+  .toast{background:var(--navy); color:#fff; padding:11px 16px; border-radius:9px; font-size:13px; box-shadow:0 10px 30px -10px rgba(0,0,0,.4); display:flex; align-items:center; gap:8px; animation:slidein .18s ease;}
+  .toast.ok{background:var(--teal);}
+  .toast.err{background:var(--red);}
+  @keyframes slidein{from{opacity:0; transform:translateX(16px);} to{opacity:1; transform:translateX(0);}}
+
+  .notif-panel{position:fixed; top:58px; right:16px; width:340px; max-height:70vh; overflow-y:auto; background:#fff; border-radius:12px; box-shadow:0 20px 50px -15px rgba(0,0,0,.35); border:1px solid var(--border); display:none; z-index:90;}
+  .notif-panel.active{display:block;}
+  .notif-panel-head{padding:14px 16px; border-bottom:1px solid var(--border); font-weight:700; font-size:13.5px; color:var(--navy);}
+  .notif-item{padding:12px 16px; border-bottom:1px solid var(--border); font-size:12.5px; cursor:pointer;}
+  .notif-item:hover{background:var(--bg);}
+  .notif-item .nt{color:var(--text);}
+  .notif-item .ntime{color:var(--text-muted); font-size:10.5px; margin-top:3px; font-family:var(--mono);}
+  .notif-item.unread{background:#FBF8EF;}
+
+  /* ---------- File manager ---------- */
+  .btn-orange{background:var(--gold-bright); color:#fff;}
+  .btn-orange:hover{filter:brightness(1.06);}
+  .btn-outline-orange{background:#fff; color:var(--gold); border:1px solid #F7B98C;}
+  .btn-outline-orange:hover{background:var(--gold-soft);}
+  .fm-wrap{display:flex; background:var(--card); border:1px solid var(--border); border-radius:var(--radius); box-shadow:var(--shadow); min-height:calc(100vh - 120px); position:relative;}
+  .fm-tree-pane{width:290px; flex:none; border-right:1px solid var(--border); display:flex; flex-direction:column; background:#FBFCFD; border-radius:var(--radius) 0 0 var(--radius);}
+  .fm-tree-head{display:flex; align-items:center; gap:8px; padding:12px 12px 10px; border-bottom:1px solid var(--border);}
+  .fm-tree-head input{flex:1; padding:8px 10px; border:1px solid var(--border); border-radius:7px; font-size:12.5px; font-style:italic;}
+  .fm-tree-title{padding:10px 14px 6px; font-size:12px; color:var(--text-muted); font-style:italic; display:flex; justify-content:space-between; align-items:center;}
+  .fm-tree{overflow-y:auto; flex:1; max-height:calc(100vh - 220px); padding-bottom:10px;}
+  .fm-node{display:flex; align-items:center; gap:6px; padding:7px 10px; font-size:12.5px; cursor:pointer; border-bottom:1px solid #EEF1F5; color:var(--text); user-select:none;}
+  .fm-node:hover{background:#F1F4F9;}
+  .fm-node.active{background:var(--gold-soft); color:var(--gold); font-weight:600;}
+  .fm-node.dim{color:var(--text-muted);}
+  .fm-special{font-weight:600; color:var(--navy); border-bottom:1px solid var(--border);}
+  .fm-special-ic{width:18px; text-align:center; flex:none;}
+  .fm-node-name{overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
+  .fm-caret{width:14px; flex:none; font-size:10px; color:var(--text-muted); text-align:center;}
+  .fm-ficon{width:18px; height:14px; flex:none;}
+  .km-ficon{width:38px; height:29px; flex:none;}
+  .fm-main-pane{flex:1; min-width:0; padding:16px 22px 26px;}
+  .fm-toolbar{display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:16px;}
+  .fm-toolbar input{width:280px; padding:9px 12px; border:1px solid var(--border); border-radius:7px; font-size:13px;}
+  .fm-toplinks{margin-left:auto; display:flex; gap:16px;}
+  .fm-link{color:var(--gold-bright); cursor:pointer; background:none; border:none; padding:0; font-weight:600; font-size:12.5px;}
+  .fm-link:hover{text-decoration:underline;}
+  .fm-pop{position:absolute; right:22px; top:58px; width:340px; max-height:60vh; overflow-y:auto; background:#fff; border:1px solid var(--border); border-radius:10px; box-shadow:0 20px 50px -15px rgba(0,0,0,.3); z-index:20;}
+  .fm-pop-head{display:flex; justify-content:space-between; align-items:center; padding:10px 14px; font-weight:700; font-size:13px; color:var(--navy); border-bottom:1px solid var(--border);}
+  .fm-section-head{display:flex; align-items:center; justify-content:space-between; margin-bottom:6px;}
+  .fm-section-head h3{font-size:16px;}
+  .km-row{display:flex; align-items:center; gap:16px; padding:14px 4px; border-bottom:1px solid var(--border); cursor:pointer;}
+  .km-row:hover{background:#FAFBFD;}
+  .km-label{flex:1; font-weight:700; color:var(--navy); font-size:14px;}
+  .km-count{font-weight:700; font-size:14px; min-width:30px; text-align:right; color:var(--text);}
+  .km-toggle{width:22px; text-align:center; color:var(--text-muted); font-size:17px;}
+  .km-stats{margin:4px 0 14px;}
+  .km-stats .stat-card{padding:12px 16px;}
+  .km-stats .stat-card .num{font-size:22px;}
+  .km-actions{display:flex; gap:6px; justify-content:flex-end; flex-wrap:nowrap;}
+  .km-step{font-size:11.5px; color:var(--text-muted); margin-top:3px;}
+  .km-step b{color:var(--gold);}
+  .km-filter-note{font-size:12px; color:var(--red); margin:-4px 0 10px; display:flex; gap:10px; align-items:center;}
+  .km-body{padding:6px 0 12px 54px; border-bottom:1px solid var(--border);}
+  .fm-table{width:100%; border-collapse:collapse;}
+  .fm-table thead th{background:#EAF1FB; color:var(--navy); font-size:11px; text-transform:none; letter-spacing:0; font-weight:700;}
+  .fm-table tbody td{font-size:12.5px; padding:9px 12px;}
+  .fm-file-cell{max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
+  .fm-open{color:var(--gold-bright); font-weight:600; text-decoration:none; white-space:nowrap;}
+  .fm-empty-note{font-size:12.5px; color:var(--text-muted); padding:10px 2px;}
+  .fm-muted{color:var(--text-muted); font-weight:400;}
+  .fm-crumb{font-size:12px; color:var(--text-muted); margin-bottom:10px;}
+  .fm-crumb a{color:var(--gold-bright); cursor:pointer;}
+  .fm-crumb a:hover{text-decoration:underline;}
+  .fm-folder-head{display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:6px;}
+  .fm-folder-head h3{font-size:17px; flex:1; min-width:180px; word-break:break-word;}
+  .fm-folder-btns{display:flex; gap:6px; flex-wrap:wrap;}
+  .fm-meta{display:flex; gap:14px; align-items:center; flex-wrap:wrap; font-size:12px; color:var(--text-muted);}
+  .fm-meta b{color:var(--text);}
+  .fm-desc{font-size:12.5px; color:var(--text); background:var(--bg); padding:8px 11px; border-radius:7px; margin-top:10px;}
+  .fm-actions-links{display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:12.5px; margin:12px 0 4px;}
+  .fm-actions-links a{color:var(--gold-bright); cursor:pointer; font-weight:600;}
+  .fm-actions-links a:hover{text-decoration:underline;}
+  .fm-actions-links a.danger{color:var(--red);}
+  .fm-actions-links .sep{color:var(--border);}
+  .fm-tag{display:inline-block; font-size:10.5px; font-weight:700; padding:2px 9px; border-radius:10px;}
+  .fm-tag.open{background:var(--teal-soft); color:var(--teal);}
+  .fm-tag.project{background:#EAF1FB; color:var(--navy-soft);}
+  .fm-tag.restricted{background:var(--red-soft); color:var(--red);}
+  .fm-subhead{font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--text-muted); font-weight:700; margin:20px 0 9px;}
+  .fm-sub-grid{display:grid; grid-template-columns:repeat(auto-fill, minmax(190px, 1fr)); gap:10px;}
+  .fm-sub{display:flex; align-items:center; gap:9px; padding:10px 12px; border:1px solid var(--border); border-radius:8px; cursor:pointer; font-size:13px; background:#fff;}
+  .fm-sub:hover{border-color:#F7B98C; background:var(--gold-soft);}
+  .fm-report-count{padding:10px 14px; font-size:12px; color:var(--text-muted); border-bottom:1px solid var(--border);}
+  .report-row td a{color:var(--navy-soft); cursor:pointer; font-weight:600;}
+  .report-row.active{background:var(--gold-soft);}
+  .perm-head{display:flex; align-items:center; gap:10px; font-family:var(--display); font-weight:700; color:var(--navy); font-size:15px; margin-bottom:14px;}
+  .dual-listbox-buttons .orange{background:var(--gold-bright); color:#fff; border-color:var(--gold-bright);}
+  .form-section-title{font-size:11.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--text-muted); font-weight:700; margin:4px 0 10px;}
+  .sig-box{display:flex; gap:14px; align-items:center; flex-wrap:wrap;}
+  .sig-preview{width:220px; height:90px; border:1px dashed var(--border); border-radius:8px; display:flex; align-items:center; justify-content:center; font-size:12px;
+    background:repeating-conic-gradient(#f3f4f6 0% 25%, #fff 0% 50%) 50% / 16px 16px;}
+  .sig-preview img{max-width:204px; max-height:78px;}
+  .sig-controls{display:flex; flex-direction:column; gap:7px;}
+  .sig-thumb{height:30px; max-width:110px; cursor:pointer; vertical-align:middle;}
+  .sig-sheet-line{font-size:12.5px; margin-top:8px;}
+  .sig-sheet-line a{color:var(--gold-bright); font-weight:600;}
+  .sig-sheet-line.err{color:var(--red);}
+  .doc-page-head{display:flex; align-items:center; gap:14px; margin-bottom:14px; flex-wrap:wrap;}
+  .doc-page-head h2{font-size:20px; flex:1; min-width:200px;}
+  .doc-page-card{margin-bottom:16px;}
+  #docDetailView .detail-meta-grid{grid-template-columns:repeat(4, minmax(0,1fr)); margin-bottom:6px;}
+  .doc-section-title{font-size:12px; margin:0 0 8px; color:var(--text-muted); text-transform:uppercase; letter-spacing:.05em;}
+  .doc-section-head{font-size:15px; color:var(--navy); text-transform:none; letter-spacing:0; font-family:var(--display); margin:22px 0 8px;}
+  .doc-table{width:100%; border-collapse:collapse;}
+  .doc-table th{background:#EAF1FB; color:var(--navy); font-size:12px; font-weight:700; text-transform:none; letter-spacing:0; padding:9px 10px; border:1px solid #D6E2F3; text-align:center;}
+  .doc-table td{font-size:12.5px; padding:9px 10px; border:1px solid var(--border); vertical-align:top;}
+  .doc-table tr.cur td{background:#FFFBF5;}
+  .doc-table a{color:var(--navy-soft); text-decoration:none; font-weight:500;}
+  .doc-table a:hover{text-decoration:underline;}
+  .doc-cur-tag{font-size:10px; font-weight:700; color:var(--gold); background:var(--gold-soft); padding:1px 7px; border-radius:9px; margin-left:4px;}
+  @media (max-width: 880px){ #docDetailView .detail-meta-grid{grid-template-columns:1fr 1fr;} }
+  .check-row{display:flex; align-items:center; gap:8px; font-size:13px; margin-bottom:9px;}
+  .check-row input{width:auto !important;}
+
+  .setup-banner{background:var(--gold-soft); border:1px solid #E9D9A6; color:#6E5309; padding:10px 14px; border-radius:9px; font-size:12.5px; margin-bottom:18px;}
+
+  @media (max-width: 880px){
+    .sidebar{width:0; padding:0; overflow:hidden; border:none;}
+    .main{margin-left:0; width:100%; padding:20px 16px 60px;}
+    .upload-grid{grid-template-columns:1fr;}
+    .stat-row{grid-template-columns:1fr 1fr;}
+    .user-meta{display:none;}
+    .detail-meta-grid{grid-template-columns:1fr;}
+    .fm-wrap{flex-direction:column;}
+    .fm-tree-pane{width:100%; border-right:none; border-bottom:1px solid var(--border);}
+    .fm-tree{max-height:260px;}
+    .fm-toolbar input{width:100%;}
+  }
+</style>
+<style id="themeV2">
+/* ================================================================
+   THEME v2 — soft "Cadra" look: Outfit type, black + pale-blue accents,
+   20px cards, pill controls, sliding highlights, smooth page motion,
+   and a dark mode (html[data-theme="dark"]).
+   Overrides the base styles above; nothing else depends on it.
+================================================================ */
+:root{
+  --ink:#0F1012; --ink-2:#2A2C31; --ink-fg:#FFFFFF;
+  --sky:#C9DCF7; --sky-2:#DCE8FA; --sky-ink:#1D3A66;
+  --navy:#0F1012; --navy-dark:#000; --navy-soft:#3A3D44;
+  --teal:#1F8A5B; --teal-soft:#E3F3EA;
+  --gold:#C2481B; --gold-bright:#E4572E; --gold-soft:#FCEAE3;
+  --red:#C23A3A; --red-soft:#FBE7E7;
+  --bg:#EEEFF1; --bg-2:#F6F7F8; --card:#FFFFFF; --border:#E6E8EC; --line:#EFF0F3;
+  --text:#16171A; --text-muted:#7A7F88;
+  --radius:20px;
+  --shadow:0 1px 0 rgba(16,18,22,.03), 0 12px 32px -18px rgba(16,18,22,.18);
+  --shadow-lg:0 30px 80px -30px rgba(16,18,22,.35);
+  --display:'Outfit', system-ui, sans-serif; --body:'Outfit', system-ui, sans-serif;
+  --ease-out:cubic-bezier(.22,1,.36,1); --ease-io:cubic-bezier(.65,0,.35,1);
+  --pill-bg:#0F1012; --pill-fg:#FFFFFF;
+  --field:#FFFFFF; --hover:#F4F5F7; --thead:#F7F8FA;
+}
+html[data-theme="dark"]{
+  --ink:#F2F3F5; --ink-2:#D9DBDF; --ink-fg:#0F1012;
+  --sky:#284A78; --sky-2:#1E3250; --sky-ink:#D6E5FB;
+  --navy:#F2F3F5; --navy-soft:#B9BEC7;
+  --teal:#4CC38A; --teal-soft:#15301F;
+  --gold:#FF8A5C; --gold-bright:#FF6A3D; --gold-soft:#3A2016;
+  --red:#FF7A7A; --red-soft:#3A1A1C;
+  --bg:#0B0C0E; --bg-2:#111215; --card:#16171A; --border:#26282D; --line:#1F2125;
+  --text:#ECEDEF; --text-muted:#8C919A;
+  --shadow:0 1px 0 rgba(255,255,255,.02), 0 16px 40px -20px rgba(0,0,0,.8);
+  --shadow-lg:0 30px 80px -30px rgba(0,0,0,.9);
+  --pill-bg:#F2F3F5; --pill-fg:#0F1012;
+  --field:#1C1D21; --hover:#1E2024; --thead:#1A1B1F;
+  color-scheme:dark;
+}
+body{font-family:var(--body); letter-spacing:-.005em; background:
+  radial-gradient(1200px 600px at 85% -10%, rgba(201,220,247,.45), transparent 60%),
+  radial-gradient(900px 500px at -10% 110%, rgba(228,87,46,.06), transparent 60%), var(--bg);
+  background-attachment:fixed; transition:background-color .35s var(--ease-out), color .35s var(--ease-out);}
+html[data-theme="dark"] body{background:radial-gradient(1200px 600px at 85% -10%, rgba(40,74,120,.35), transparent 60%), var(--bg); background-attachment:fixed;}
+h1,h2,h3,h4{font-family:var(--display); color:var(--text); letter-spacing:-.02em; font-weight:600;}
+.view-head h2{font-size:30px; font-weight:500; letter-spacing:-.03em;}
+.view .view > .view-head h2{font-size:21px;}
+.view-sub{font-size:13.5px;}
+:focus-visible{outline:2px solid var(--sky-ink); outline-offset:2px;}
+
+/* page motion */
+@keyframes riseIn{from{opacity:0; transform:translateY(10px);} to{opacity:1; transform:none;}}
+.main > .view.active, #configHost > .view.active, #mastersHost > .view.active{animation:riseIn .6s var(--ease-out) both;}
+.card, .stat-card, .fm-wrap{transition:box-shadow .3s var(--ease-out), transform .3s var(--ease-out), background-color .35s var(--ease-out), border-color .35s;}
+
+/* top bar: light glass */
+.topbar{background:rgba(238,239,241,.72); backdrop-filter:saturate(1.4) blur(14px); -webkit-backdrop-filter:saturate(1.4) blur(14px); border-bottom:1px solid transparent; height:64px; padding:0 22px;}
+html[data-theme="dark"] .topbar{background:rgba(11,12,14,.72);}
+.top-title{color:var(--text); font-size:17px; font-weight:600; display:flex; align-items:center; gap:10px; letter-spacing:-.02em;}
+.top-title small{color:var(--text-muted); font-size:11px; letter-spacing:0; font-weight:400;}
+.brand-mark{width:38px; height:38px; border-radius:12px; background:var(--ink); color:var(--ink-fg); display:flex; align-items:center; justify-content:center; font-weight:700; font-size:13px; flex:none; letter-spacing:-.02em;}
+.icon-btn{width:40px; height:40px; border-radius:50%; background:var(--card); color:var(--text); box-shadow:var(--shadow); border:1px solid var(--border); transition:transform .25s var(--ease-out), background-color .3s;}
+.icon-btn:hover{background:var(--hover); transform:translateY(-1px);}
+.icon-btn svg{width:18px; height:18px;}
+.notif-dot{background:var(--gold-bright); top:-2px; right:-2px; box-shadow:0 0 0 2px var(--bg);}
+.user-chip{background:var(--card); border:1px solid var(--border); box-shadow:var(--shadow); padding:4px 14px 4px 4px; border-radius:999px;}
+.user-avatar{width:32px; height:32px; background:var(--sky); color:var(--sky-ink); font-size:12px;}
+.user-meta b{color:var(--text); font-size:13px;}
+.user-meta span{color:var(--text-muted); font-size:11px;}
+
+/* sidebar: floating rounded panel with a sliding pill */
+.sidebar{top:64px; left:14px; bottom:14px; width:206px; background:var(--card); border:1px solid var(--border); border-radius:24px; box-shadow:var(--shadow); padding:14px 10px; transition:background-color .35s var(--ease-out), border-color .35s;}
+.main{margin-left:232px; margin-top:64px; width:calc(100% - 232px); padding:22px 28px 60px;}
+.nav-group-label{font-size:10.5px; letter-spacing:.09em; margin:14px 12px 8px; color:var(--text-muted); font-weight:600;}
+.nav-item{position:relative; z-index:1; border-radius:999px; padding:10px 14px; color:var(--text); font-weight:500; font-size:14px; transition:color .45s var(--ease-out) .12s, background-color .2s;}
+.nav-item .ic{display:inline-flex; width:18px; height:18px; align-items:center; justify-content:center;}
+.nav-item .ic svg{width:18px; height:18px;}
+.nav-item:hover{background:var(--hover);}
+.has-slide-pill .nav-item.active, .has-slide-pill .nav-item.active:hover{background:transparent; color:var(--pill-fg);}
+.nav-badge{background:var(--gold-bright); border-radius:999px; min-width:20px; text-align:center; padding:1px 6px; font-weight:600;}
+.slide-pill{position:absolute; left:0; top:0; width:0; height:0; background:var(--pill-bg); border-radius:999px; z-index:0; pointer-events:none; opacity:0; transition:opacity .2s, background-color .35s;}
+.slide-pill.on{opacity:1;}
+
+/* cards */
+.card, .stat-card, .master-card, .queue-card{border-radius:var(--radius); border:1px solid var(--border); box-shadow:var(--shadow); background:var(--card);}
+.panel{padding:22px 24px;}
+.fm-wrap{border-radius:24px; overflow:hidden; background:var(--card);}
+.fm-tree-pane{background:var(--bg-2); border-radius:24px 0 0 24px;}
+.fm-tree-head input, .fm-toolbar input{border-radius:999px; background:var(--field); padding:9px 14px;}
+.fm-node{border-bottom:none; margin:1px 8px; border-radius:12px; padding:8px 10px; transition:background-color .2s, color .2s;}
+.fm-node:hover{background:var(--hover);}
+.fm-node.active{background:var(--ink); color:var(--ink-fg);}
+.fm-node.active .fm-caret{color:var(--ink-fg);}
+.fm-special{color:var(--text); border-bottom:none;}
+
+/* stat cards like the video: 1st black, 2nd pale blue, rest white */
+.stat-row, .km-stats{gap:14px;}
+.stat-card{padding:18px 20px; min-height:104px; display:flex; flex-direction:column; justify-content:flex-end;}
+.stat-card .num{font-family:var(--display); font-size:30px; font-weight:500; letter-spacing:-.03em; color:var(--text);}
+.km-stats .stat-card .num{font-size:28px;}
+.stat-card .lbl{font-size:12.5px; color:var(--text-muted); order:-1; margin:0 0 auto;}
+.stat-row > .stat-card:nth-child(1), .km-stats > .stat-card:nth-child(1){background:var(--ink); border-color:var(--ink);}
+.stat-row > .stat-card:nth-child(1) .num, .km-stats > .stat-card:nth-child(1) .num{color:var(--ink-fg);}
+.stat-row > .stat-card:nth-child(1) .lbl, .km-stats > .stat-card:nth-child(1) .lbl{color:color-mix(in srgb, var(--ink-fg) 70%, transparent);}
+.stat-row > .stat-card:nth-child(2), .km-stats > .stat-card:nth-child(2){background:var(--sky); border-color:var(--sky);}
+.stat-row > .stat-card:nth-child(2) .num, .km-stats > .stat-card:nth-child(2) .num{color:var(--sky-ink);}
+.stat-row > .stat-card:nth-child(2) .lbl, .km-stats > .stat-card:nth-child(2) .lbl{color:color-mix(in srgb, var(--sky-ink) 75%, transparent);}
+.stat-card.clickable:hover{transform:translateY(-3px); box-shadow:var(--shadow-lg);}
+.stat-card.stat-active{outline:2px solid var(--red); outline-offset:2px;}
+
+/* buttons: pills */
+.btn{border-radius:999px; padding:10px 20px; font-weight:500; font-size:14px; transition:transform .2s var(--ease-out), filter .2s, background-color .25s, box-shadow .25s;}
+.btn:hover{transform:translateY(-1px);}
+.btn:active{transform:translateY(0) scale(.98);}
+.btn-sm{padding:7px 14px; font-size:13px;}
+.btn-primary, .btn-teal{background:var(--ink); color:var(--ink-fg);}
+.btn-primary:hover, .btn-teal:hover{filter:none; box-shadow:0 10px 24px -12px rgba(0,0,0,.5);}
+.btn-ghost{background:var(--card); color:var(--text); border:1px solid var(--border);}
+.btn-ghost:hover{background:var(--hover);}
+.btn-orange, .btn-gold{background:var(--gold-bright); color:#fff;}
+.btn-outline-orange{background:var(--card); color:var(--gold); border:1px solid color-mix(in srgb, var(--gold-bright) 45%, transparent);}
+.btn-outline-orange:hover{background:var(--gold-soft);}
+.btn-red{background:var(--red); color:#fff;}
+.icon-btn-sm{border-radius:8px;}
+.icon-btn-sm:hover{background:var(--hover); color:var(--text);}
+
+/* fields */
+.field label{font-weight:500; color:var(--text-muted);}
+.field input, .field select, .field textarea, .picker-bar select, .master-add-row input, .workflow-add-row input, .workflow-add-row select, .status-edit-row input, .dual-listbox select{
+  border-radius:14px; border:1px solid var(--border); background:var(--field); color:var(--text); transition:border-color .2s, box-shadow .2s;}
+.field input:focus, .field select:focus, .field textarea:focus{border-color:var(--sky-ink); box-shadow:0 0 0 4px color-mix(in srgb, var(--sky) 55%, transparent); outline:none;}
+select{color:var(--text); background-color:var(--field);}
+
+/* tables */
+thead th{background:var(--thead); color:var(--text-muted); font-weight:600; border-bottom:1px solid var(--line);}
+tbody td{border-bottom:1px solid var(--line);}
+tbody tr{transition:background-color .18s;}
+tbody tr:hover{background:var(--hover);}
+.fm-table thead th, .doc-table th{background:var(--thead); color:var(--text-muted); border-color:var(--line);}
+.doc-table td{border-color:var(--line);}
+.doc-table tr.cur td{background:color-mix(in srgb, var(--sky) 25%, transparent);}
+.doc-table a, .report-row td a{color:var(--sky-ink);}
+html[data-theme="dark"] .doc-table a, html[data-theme="dark"] .report-row td a{color:#9EC2F5;}
+.drawing-code{background:var(--bg-2); color:var(--text); border-radius:8px;}
+
+/* status badges */
+.badge{border-radius:999px; font-weight:600; padding:4px 11px;}
+.badge.st-published{background:var(--ink); color:var(--ink-fg);}
+.badge.st-pending_review{background:var(--sky-2); color:var(--sky-ink);}
+.badge.st-pending_review .dot{background:var(--sky-ink);}
+.badge.st-approved{background:var(--teal-soft); color:var(--teal);}
+
+/* modals */
+.modal-overlay{background:rgba(12,13,16,.38); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px);}
+.modal{background:var(--card); color:var(--text); border-radius:26px; box-shadow:var(--shadow-lg); border:1px solid var(--border); animation:modalIn .5s var(--ease-out);}
+@keyframes modalIn{from{opacity:0; transform:translateY(14px) scale(.97);} to{opacity:1; transform:none;}}
+.modal-head{border-bottom-color:var(--line) !important;}
+.modal-foot{border-top-color:var(--line) !important;}
+
+/* configurations: segmented tabs + pill row (both get sliding pills) */
+.cfg-tabs-card{background:transparent; border:none; box-shadow:none; overflow:visible;}
+.cfg-tabs{display:inline-flex; position:relative; gap:2px; padding:5px; background:var(--card); border:1px solid var(--border); border-radius:999px; box-shadow:var(--shadow);}
+.cfg-tab{position:relative; z-index:1; border:0; margin:0; padding:9px 20px; border-radius:999px; font-weight:500; font-size:14px; color:var(--text-muted); background:transparent; transition:color .45s var(--ease-out) .12s;}
+.cfg-tab.active{color:var(--pill-fg); background:transparent; border:0;}
+.cfg-tabs:not(.has-slide-pill) .cfg-tab.active{background:var(--pill-bg);}
+.cfg-pills{position:relative; padding:14px 2px 4px;}
+.cfg-pill{position:relative; z-index:1; background:transparent; border:1px solid transparent; padding:8px 16px; font-weight:500; color:var(--text-muted); transition:color .45s var(--ease-out) .12s, background-color .2s;}
+.cfg-pill:hover{background:var(--hover); color:var(--text); border-color:transparent;}
+.cfg-pill.active, .cfg-pill.active:hover{background:transparent; color:var(--sky-ink); border-color:transparent;}
+.cfg-pills:not(.has-slide-pill) .cfg-pill.active{background:var(--sky);}
+.cfg-pills .slide-pill{background:var(--sky);}
+
+/* misc surfaces */
+.picker-bar{border-radius:20px;}
+.master-item{background:var(--bg-2); border-radius:12px;}
+.master-subitem{background:var(--card);}
+.fm-sub{background:var(--card); border-radius:14px; transition:transform .25s var(--ease-out), border-color .2s, background-color .2s;}
+.fm-sub:hover{transform:translateY(-2px); border-color:var(--border); background:var(--hover);}
+.fm-pop{background:var(--card); border-radius:18px;}
+.fm-desc{background:var(--bg-2);}
+.dropzone{background:var(--bg-2); border-radius:18px; border-color:var(--border); transition:border-color .2s, background-color .2s;}
+.dropzone.drag{border-color:var(--sky-ink); background:color-mix(in srgb, var(--sky) 40%, transparent); color:var(--sky-ink);}
+.dropzone strong{color:var(--text);}
+.filepill{background:var(--sky-2); color:var(--sky-ink);}
+.progress-bar{background:var(--ink);}
+.km-row:hover{background:var(--hover); border-radius:14px;}
+.km-label{color:var(--text); font-weight:600;}
+.fm-tag.project{background:var(--sky-2); color:var(--sky-ink);}
+.step-chip.pending{background:var(--bg-2); color:var(--text-muted);}
+.empty-state b{color:var(--text);}
+.auth-hint{color:var(--text-muted);}
+.setup-banner{border-radius:14px;}
+
+/* dark mode: catch light inline backgrounds set by the app's scripts */
+html[data-theme="dark"] [style*="background:#FFF6EC"], html[data-theme="dark"] [style*="background:#FFFBF5"],
+html[data-theme="dark"] [style*="background:#FBF8EF"]{background:var(--gold-soft) !important; color:var(--text);}
+html[data-theme="dark"] [style*="background:#E8F0FA"], html[data-theme="dark"] [style*="background:#EAF1FB"],
+html[data-theme="dark"] [style*="background:#F1F4F9"]{background:var(--sky-2) !important; color:var(--sky-ink) !important;}
+html[data-theme="dark"] [style*="background:#fff"], html[data-theme="dark"] [style*="background:#FAFBFC"],
+html[data-theme="dark"] [style*="background:#FBFCFD"], html[data-theme="dark"] [style*="background:#FAFBFD"],
+html[data-theme="dark"] [style*="background:#EEF0F4"]{background:var(--card) !important;}
+html[data-theme="dark"] .sig-preview{background:#fff;}
+html[data-theme="dark"] img.sig-thumb{background:#fff; border-radius:6px; padding:2px;}
+html[data-theme="dark"] .multi-up-table th{background:var(--thead);}
+
+html[data-theme="dark"] .btn-red{background:#E5484D; color:#fff;}
+html[data-theme="dark"] .btn-orange, html[data-theme="dark"] .btn-gold{color:#fff;}
+/* theme switch button icon swap */
+.theme-btn .moon{display:block;} .theme-btn .sun{display:none;}
+html[data-theme="dark"] .theme-btn .moon{display:none;} html[data-theme="dark"] .theme-btn .sun{display:block;}
+
+@media (max-width: 880px){
+  .sidebar{width:0; padding:0; border:none; left:0;}
+  .main{margin-left:0; width:100%; padding:18px 14px 60px;}
+  .view-head h2{font-size:24px;}
+}
+</style>
+</head>
+<body>
+
+<!-- ============================================================ LOGIN / REGISTER ============================================================ -->
+<div id="loginScreen">
+  <div class="login-hero" aria-hidden="true">
+    <img src="assets/login-banner.webp" alt="">
+  </div>
+  <div class="login-side">
+    <img class="login-logo" src="assets/mp-logo.jpg" alt="MP Developers — Trust Forever">
+    <h1 class="login-title">Document Management System</h1>
+    <p class="login-sub">Sign in with your MP Developers account</p>
+    <div class="auth-error" id="authError"></div>
+    <div class="auth-info" id="authInfo"></div>
+    <form id="loginForm" onsubmit="return handleLogin(event)">
+      <div class="field"><label for="loginEmail">Email</label><input type="email" id="loginEmail" required autocomplete="username" placeholder="name@mpdevelopers.com"></div>
+      <div class="field"><label for="loginPassword">Password</label>
+        <div class="pw-wrap"><input type="password" id="loginPassword" required autocomplete="current-password" placeholder="Your password">
+          <button type="button" class="pw-toggle" id="pwToggle" onclick="togglePasswordView()" aria-label="Show password">Show</button></div>
       </div>
+      <div class="login-row"><button type="button" class="login-link" onclick="sendLoginPasswordReset()">Forgot password?</button></div>
+      <button class="login-btn" type="submit" id="loginBtn">Sign In</button>
+    </form>
+    <div class="login-help">Accounts are created by your Admin &mdash; there's no self-registration. Don't have one yet? Ask the ERP team.</div>
+    <div class="login-foot"><b>TRUST <span>FOREVER</span></b><br>&copy; <span id="loginYear">2026</span> MP Developers Pvt Ltd</div>
+  </div>
+</div>
+
+
+<!-- ============================================================ APP SHELL ============================================================ -->
+<div id="appShell">
+  <div class="topbar">
+    <div class="topbar-left">
+      <div class="top-title"><span class="brand-mark">MP</span><span>MP DMS<small>Document Management</small></span></div>
     </div>
-    <div class="fm-meta">
-      Folder Number : <b>${fmtFolderNo(f.folderNo)}</b>
-      ${linkedProjectMaster(f) ? `<span class="fm-tag project">&#127959; Project folder</span>` : ''}
-      <span class="fm-tag ${restricted ? 'restricted' : 'open'}">${restricted ? 'Restricted' : 'Open to all users'}</span>
-      <span>Workflow: ${wfText}</span>
+    <div class="topbar-right">
+      <button class="icon-btn theme-btn" onclick="toggleTheme()" title="Switch light / dark" aria-label="Switch light or dark mode">
+        <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+        <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+      </button>
+      <button class="icon-btn" id="notifBtn" onclick="toggleNotifPanel()" title="Notifications" aria-label="Notifications">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="notif-dot hidden" id="notifDot">0</span>
+      </button>
+      <div class="user-chip">
+        <div class="user-avatar" id="userAvatar">?</div>
+        <div class="user-meta"><b id="userName">&mdash;</b><span id="userRole">&mdash;</span></div>
+      </div>
+      <button class="icon-btn" onclick="handleLogout()" title="Sign out" aria-label="Sign out"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/></svg></button>
     </div>
-    ${f.description ? `<div class="fm-desc">${escapeHtml(f.description)}</div>` : ''}
-    ${actionLinks}
-    ${subs.length ? `<div class="fm-subhead">Folders</div><div class="fm-sub-grid">${subs.map(s => `<div class="fm-sub" onclick="openFmFolder('${s.id}')">${FOLDER_SVG}<span>${escapeHtml(s.name)}</span></div>`).join('')}</div>` : ''}
-    <div class="fm-subhead">Files${access && fmFolderDocs ? ` (${fmFolderDocs.length})` : ''}</div>
-    ${filesHtml}`;
-}
+  </div>
 
-/* ---------------- quick links / subscriptions / default ---------------- */
-function toggleQuickLink(id){
-  const on = myPrefs.quickLinks.includes(id);
-  db.collection('userPrefs').doc(currentUser.uid).set({
-    quickLinks: on ? firebase.firestore.FieldValue.arrayRemove(id) : firebase.firestore.FieldValue.arrayUnion(id)
-  }, { merge: true })
-    .then(() => toast(on ? 'Removed from My Quick Links.' : 'Added to My Quick Links.', 'ok'))
-    .catch(err => toast('Could not save: ' + err.message, 'err'));
-}
-function toggleSubscribe(id){
-  const f = foldersById.get(id); if(!f) return;
-  const on = (f.subscribers || []).includes(currentUser.uid);
-  db.collection('folders').doc(id).update({
-    subscribers: on ? firebase.firestore.FieldValue.arrayRemove(currentUser.uid) : firebase.firestore.FieldValue.arrayUnion(currentUser.uid)
-  })
-    .then(() => toast(on ? 'Unsubscribed.' : "Subscribed — you'll be notified when files are added here or in its subfolders.", 'ok'))
-    .catch(err => toast('Could not save: ' + err.message, 'err'));
-}
-function toggleFmLinksPanel(which){
-  fmLinksPanel = fmLinksPanel === which ? null : which;
-  renderFmLinksPanel();
-}
-function renderFmLinksPanel(){
-  const el = document.getElementById('fmLinksPanel');
-  if(!el) return;
-  if(!fmLinksPanel || !currentUser){ el.classList.add('hidden'); return; }
-  const ids = fmLinksPanel === 'quick'
-    ? myPrefs.quickLinks.filter(id => foldersById.has(id))
-    : foldersData.filter(f => (f.subscribers || []).includes(currentUser.uid)).map(f => f.id);
-  const title = fmLinksPanel === 'quick' ? 'My Quick Links' : 'Subscribed Folders';
-  el.innerHTML = `<div class="fm-pop-head">${title}<button class="modal-close" onclick="toggleFmLinksPanel(null)">&times;</button></div>` +
-    (ids.length
-      ? ids.map(id => `<div class="fm-node" onclick="openFmFolder('${id}')">${FOLDER_SVG}<span class="fm-node-name">${escapeHtml(folderPath(id))}</span></div>`).join('')
-      : `<div class="fm-empty-note" style="padding:12px 14px;">${fmLinksPanel === 'quick' ? 'Open a folder and click &#9734; Quick Link to pin it here.' : 'Open a folder and click Subscribe to follow it.'}</div>`);
-  el.classList.remove('hidden');
-}
+  <div class="sidebar">
+    <div class="nav-group-label">Document Management</div>
+    <button class="nav-item active" data-view="filesView" onclick="openFmDashboard()"><span class="ic">&#128194;</span> Files<span class="nav-badge hidden" id="queueBadge" title="Files waiting for your review/approval">0</span></button>
+    <button class="nav-item" data-view="fmReportsView" onclick="switchView('fmReportsView')"><span class="ic">&#128202;</span> Reports</button>
+    <button class="nav-item" data-view="alertsView" onclick="switchView('alertsView')"><span class="ic">&#9888;</span> Alerts</button>
+    <button class="nav-item" data-view="importDocsView" onclick="switchView('importDocsView')"><span class="ic">&#128229;</span> Import Old Docs</button>
+    <div class="nav-group-label hidden" id="adminNavGroup">Admin</div>
+    <button class="nav-item hidden" id="adminUsersNavBtn" data-view="usersView" onclick="switchView('usersView')"><span class="ic">&#128101;</span> Manage Users</button>
+    <button class="nav-item hidden admin-master-nav" data-view="mastersView" onclick="switchView('mastersView')"><span class="ic">&#128451;</span> Masters</button>
+    <button class="nav-item hidden admin-master-nav" data-view="configView" onclick="switchView('configView')"><span class="ic">&#9881;</span> Configurations</button>
+  </div>
 
-/* ---------------- search ---------------- */
-function fmQuickSearch(){
-  const kw = document.getElementById('fmSearchInput').value.trim();
-  if(!kw){ toast('Type a drawing number, title, file name, project or category to search.', 'err'); return; }
-  runFmSearch({ keyword: kw }, `"${kw}"`);
-}
-function docMatchesCrit(d, c){
-  if(c.keyword){
-    const hay = [d.title, d.drawingNumber, d.currentFileName, d.project, d.category, d.department, d.createdByName].join(' ').toLowerCase();
-    if(!c.keyword.toLowerCase().split(/\s+/).every(w => hay.includes(w))) return false;
-  }
-  if(c.folderId){
-    if(c.folderId === UNFILED){ if(d.folderId) return false; }
-    else {
-      const ok = d.folderId === c.folderId || (c.includeSub && descendantIds(c.folderId).includes(d.folderId));
-      if(!ok) return false;
-    }
-  }
-  if(c.project && d.project !== c.project) return false;
-  if(c.department && d.department !== c.department) return false;
-  if(c.category && d.category !== c.category) return false;
-  if(c.status && d.status !== c.status) return false;
-  if(c.uploadedBy && d.createdBy !== c.uploadedBy) return false;
-  const ms = tsMs(d.createdAt);
-  if(c.from && ms < new Date(c.from + 'T00:00:00').getTime()) return false;
-  if(c.to && ms > new Date(c.to + 'T23:59:59').getTime()) return false;
-  return true;
-}
-function runFmSearch(crit, label, opts){
-  fmSearchState = { crit, label, results: null };
-  fmShowAllDocs = false; fmActiveFolderId = null; fmPendingFolderId = null;
-  fmLinksPanel = null; renderFmLinksPanel();
-  showFilesView();
-  fmHistory(opts, { view: 'filesView', search: true, crit, label }, '#search');
-  renderFmMain();
-  fetchAllDocuments().then(docs => {
-    if(!fmSearchState || fmSearchState.crit !== crit) return;
-    fmSearchState.results = docs.filter(d => canAccessDoc(d) && docMatchesCrit(d, crit));
-    renderFmMain();
-  }).catch(err => { toast('Search failed: ' + err.message, 'err'); fmSearchState = null; renderFmMain(); });
-}
-function renderFmSearchResults(el){
-  const s = fmSearchState;
-  const body = s.results === null
-    ? '<div class="fm-empty-note">Searching&hellip;</div>'
-    : (s.results.length === 0 ? '<div class="fm-empty-note">No files match.</div>' :
-      `<table class="fm-table"><thead><tr><th>Drawing No.</th><th>Title</th><th>Folder</th><th>Project</th><th>Status</th><th>Uploaded By</th><th>Updated</th></tr></thead><tbody>
-        ${s.results.map(d => `<tr onclick="openDocumentDetail('${d.id}')">
-          <td><span class="drawing-code">${escapeHtml(d.drawingNumber || '—')}</span></td>
-          <td>${escapeHtml(d.title || '—')}</td>
-          <td>${escapeHtml(folderPath(d.folderId))}</td>
-          <td>${escapeHtml(d.project || '—')}</td>
-          <td><span class="badge st-${d.status}"><span class="dot"></span>${escapeHtml(STATUS_LABELS[d.status] || d.status)}</span></td>
-          <td>${escapeHtml(d.createdByName || '—')}</td>
-          <td>${timeAgo(d.updatedAt)}</td>
-        </tr>`).join('')}</tbody></table>`);
-  el.innerHTML = `
-    <div class="fm-section-head">
-      <h3>Search results ${s.results ? `<span class="fm-muted">(${s.results.length})</span>` : ''}</h3>
-      <button class="fm-link" onclick="openFmDashboard()">&larr; Back</button>
-    </div>
-    <div class="fm-meta" style="margin-bottom:12px;">For ${escapeHtml(s.label)}</div>
-    ${body}`;
-}
-function openAdvancedSearchModal(){
-  const opts = (items, placeholder) => `<option value="">${placeholder}</option>` + items.map(([v, l]) => `<option value="${escapeHtml(v)}">${escapeHtml(l)}</option>`).join('');
-  const folderItems = folderOptions(true).map(o => [o.id, o.path]);
-  folderItems.unshift([UNFILED, '(Unfiled — uploaded before folders)']);
-  document.getElementById('asFolder').innerHTML = opts(folderItems, 'Any folder');
-  document.getElementById('asProject').innerHTML = opts(mastersData.projectMasters.filter(p => !p.parentId).map(p => [p.name, p.name]), 'Any project');
-  document.getElementById('asDepartment').innerHTML = opts(mastersData.departmentMasters.filter(p => !p.parentId).map(p => [p.name, p.name]), 'Any department');
-  document.getElementById('asCategory').innerHTML = opts(mastersData.categoryMasters.filter(p => !p.parentId).map(p => [p.name, p.name]), 'Any category');
-  document.getElementById('asStatus').innerHTML = opts(Object.entries(STATUS_LABELS), 'Any status');
-  document.getElementById('asUploadedBy').innerHTML = opts(usersData.map(u => [u.id, u.name]), 'Anyone');
-  document.getElementById('asKeyword').value = document.getElementById('fmSearchInput').value.trim();
-  openModal('advSearchModalOverlay');
-}
-function submitAdvancedSearch(){
-  const g = id => document.getElementById(id).value;
-  const crit = {
-    keyword: g('asKeyword').trim(), folderId: g('asFolder'), includeSub: document.getElementById('asIncludeSub').checked,
-    project: g('asProject'), department: g('asDepartment'), category: g('asCategory'), status: g('asStatus'),
-    uploadedBy: g('asUploadedBy'), from: g('asFrom'), to: g('asTo')
-  };
-  const parts = [];
-  if(crit.keyword) parts.push(`"${crit.keyword}"`);
-  if(crit.folderId) parts.push('folder ' + (crit.folderId === UNFILED ? '(Unfiled)' : folderPath(crit.folderId)) + (crit.includeSub ? ' + subfolders' : ''));
-  ['project', 'department', 'category'].forEach(k => { if(crit[k]) parts.push(k + ' ' + crit[k]); });
-  if(crit.status) parts.push('status ' + (STATUS_LABELS[crit.status] || crit.status));
-  if(crit.uploadedBy) parts.push('uploaded by ' + userName(crit.uploadedBy));
-  if(crit.from || crit.to) parts.push(`uploaded ${crit.from || '…'} to ${crit.to || '…'}`);
-  closeModal('advSearchModalOverlay');
-  runFmSearch(crit, parts.join(', ') || 'all files');
-}
+  <div class="main">
 
-/* ============================================================
-   FOLDER CREATE / RENAME / DELETE
-============================================================ */
-function allocateFolderNo(){
-  const ref = db.collection('counters').doc('folders');
-  return db.runTransaction(tx => tx.get(ref).then(s => {
-    const n = s.exists ? (s.data().next || 1) : 1;
-    tx.set(ref, { next: n + 1 });
-    return n;
-  }));
-}
-// Admin anywhere; other users need "Create subfolders" in User Access and access to the folder.
-function canCreateSubfolderIn(parentId){
-  if(!parentId || !currentUser) return false;
-  if(fmIsAdmin()) return true;
-  return canAccessFolder(parentId) && typeof canAccessPage === 'function' && canAccessPage('createFolder');
-}
-function openCreateFolderModal(parentId){
-  if(!parentId){ toast('Root folders are created from projects. Add the project in Masters → Project Master and its folder appears automatically.', 'err'); return; }
-  if(!canCreateSubfolderIn(parentId)){ toast("You don't have permission to create subfolders here. Ask an Admin (Configurations → User Access → Create subfolders).", 'err'); return; }
-  fmFolderModal = { mode: 'create', parentId: parentId || null };
-  document.getElementById('cfTitle').textContent = parentId ? 'New Subfolder' : 'Create Root Folder';
-  document.getElementById('cfParent').textContent = parentId ? 'Inside: ' + folderPath(parentId) : 'Top level (root folder)';
-  document.getElementById('cfName').value = '';
-  document.getElementById('cfConfirmBtn').textContent = 'Create';
-  openModal('createFolderModalOverlay');
-  setTimeout(() => document.getElementById('cfName').focus(), 0);
-}
-function openRenameFolderModal(id){
-  const f = foldersById.get(id); if(!f) return;
-  const pm = linkedProjectMaster(f);
-  if(pm){ toast(`"${f.name}" is a project folder — rename the project in Masters → Project Master and the folder follows.`, 'err'); return; }
-  fmFolderModal = { mode: 'rename', folderId: id, parentId: f.parentId || null };
-  document.getElementById('cfTitle').textContent = 'Rename Folder';
-  document.getElementById('cfParent').textContent = 'Current path: ' + folderPath(id);
-  document.getElementById('cfName').value = f.name;
-  document.getElementById('cfConfirmBtn').textContent = 'Save';
-  openModal('createFolderModalOverlay');
-  setTimeout(() => { const el = document.getElementById('cfName'); el.focus(); el.select(); }, 0);
-}
-function folderNameIssue(name, parentId, excludeId){
-  if(!name) return 'Please enter a folder name.';
-  if(/[\/\\]/.test(name)) return 'Folder names can\'t contain / or \\.';
-  if(name.length > 80) return 'Folder name is too long (80 characters max).';
-  const dup = childFolders(parentId).some(f => f.id !== excludeId && f.name.toLowerCase() === name.toLowerCase());
-  return dup ? 'A folder with that name already exists here.' : null;
-}
-function submitCreateFolder(){
-  const m = fmFolderModal; if(!m) return;
-  const name = document.getElementById('cfName').value.trim();
-  const issue = folderNameIssue(name, m.parentId, m.folderId);
-  if(issue){ toast(issue, 'err'); return; }
-  if(m.mode !== 'rename' && !m.parentId){ toast('Root folders are created from projects (Masters → Project Master).', 'err'); return; }
-  if(m.mode !== 'rename' && !canCreateSubfolderIn(m.parentId)){ toast("You don't have permission to create subfolders here.", 'err'); return; }
-  if(m.mode === 'rename' && !fmIsAdmin()){ toast('Only Admin can rename folders.', 'err'); return; }
-  const btn = document.getElementById('cfConfirmBtn');
-  btn.disabled = true;
-  const now = firebase.firestore.FieldValue.serverTimestamp();
-  const p = m.mode === 'rename'
-    ? db.collection('folders').doc(m.folderId).update({ name, updatedAt: now })
-    : allocateFolderNo().then(no => db.collection('folders').add({
-        name, parentId: m.parentId, folderNo: no, description: '',
-        permissions: { users: [], roles: [], departments: [], applyToSubfolders: true },
-        reviewers: [], approvers: [], subscribers: [],
-        createdBy: currentUser.uid, createdByName: currentUser.name, createdAt: now, updatedAt: now
-      }));
-  p.then(() => {
-    if(m.parentId) fmExpanded.add(m.parentId);
-    toast(m.mode === 'rename' ? 'Folder renamed.' : 'Folder created.', 'ok');
-    closeModal('createFolderModalOverlay');
-  }).catch(err => toast('Could not save: ' + err.message, 'err'))
-    .finally(() => { btn.disabled = false; });
-}
-function deleteFolder(id){
-  const f = foldersById.get(id); if(!f) return;
-  const pm = linkedProjectMaster(f);
-  if(pm){ toast(`"${f.name}" is the folder for project "${pm.name}". Delete the project in Masters → Project Master first — the folder (and its files) is then kept as an ordinary folder.`, 'err'); return; }
-  if(childFolders(id).length){ toast('This folder has subfolders — delete or move them first.', 'err'); return; }
-  db.collection('documents').where('folderId', '==', id).limit(1).get().then(s => {
-    if(!s.empty){ toast('This folder still has files — move them out first (Configurations → Move File Location).', 'err'); return; }
-    if(!confirm(`Are you sure you want to delete this folder?\n\n"${folderPath(id)}"`)) return;
-    return db.collection('folders').doc(id).delete().then(() => {
-      toast('Folder deleted.', 'ok');
-      if(fmActiveFolderId === id) openFmDashboard({ history: 'replace' });
-    });
-  }).catch(err => toast('Could not delete: ' + err.message, 'err'));
-}
-
-/* ============================================================
-   FOLDER PROPERTIES (name, description, reviewers, approvers)
-============================================================ */
-function populateUserDualListbox(availId, selId, selectedUids){
-  const sel = new Set(selectedUids || []);
-  const label = u => `${u.name}${u.department ? ' (' + u.department + ')' : ''}`;
-  const active = usersData.filter(u => u.enabled !== false);
-  document.getElementById(availId).innerHTML = active.filter(u => !sel.has(u.id)).map(u => `<option value="${u.id}">${escapeHtml(label(u))}</option>`).join('');
-  document.getElementById(selId).innerHTML = [...sel].map(uid => {
-    const u = usersData.find(x => x.id === uid);
-    return `<option value="${uid}">${escapeHtml(u ? label(u) : 'Unknown user')}</option>`;
-  }).join('');
-}
-function openFolderPropsModal(id){
-  const f = foldersById.get(id); if(!f) return;
-  fmPropsFolderId = id;
-  document.getElementById('fpPath').textContent = folderPath(id);
-  document.getElementById('fpFolderNo').textContent = fmtFolderNo(f.folderNo);
-  document.getElementById('fpCreated').textContent = `${f.createdByName || '—'} · ${fmtDay(f.createdAt)}`;
-  document.getElementById('fpName').value = f.name;
-  const pm = linkedProjectMaster(f);
-  document.getElementById('fpName').disabled = !!pm;
-  document.getElementById('fpNameNote').textContent = pm ? 'Project folder — its name follows the project in Masters → Project Master.' : '';
-  document.getElementById('fpDescription').value = f.description || '';
-  populateUserDualListbox('fpRevAvail', 'fpRevSel', f.reviewers || []);
-  populateUserDualListbox('fpAppAvail', 'fpAppSel', f.approvers || []);
-  const parentSrc = f.parentId ? folderWorkflowSource(f.parentId) : null;
-  document.getElementById('fpInheritNote').innerHTML = parentSrc
-    ? `If you leave both lists empty, this folder inherits <b>${(parentSrc.reviewers || []).length} reviewer(s) &rarr; ${(parentSrc.approvers || []).length} approver(s)</b> from <b>${escapeHtml(folderPath(parentSrc.id))}</b>.`
-    : 'If you leave both lists empty, uploads here use the <b>Document Category workflow</b> from Configurations &rarr; Workflow Configuration.';
-  openModal('folderPropsModalOverlay');
-}
-function submitFolderProps(){
-  const id = fmPropsFolderId; const f = foldersById.get(id); if(!f) return;
-  const name = linkedProjectMaster(f) ? f.name : document.getElementById('fpName').value.trim();
-  const issue = folderNameIssue(name, f.parentId || null, id);
-  if(issue){ toast(issue, 'err'); return; }
-  const vals = sid => Array.from(document.getElementById(sid).options).map(o => o.value);
-  db.collection('folders').doc(id).update({
-    name, description: document.getElementById('fpDescription').value.trim(),
-    reviewers: vals('fpRevSel'), approvers: vals('fpAppSel'),
-    updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-  }).then(() => { toast('Folder properties saved. New uploads here will use this workflow.', 'ok'); closeModal('folderPropsModalOverlay'); })
-    .catch(err => toast('Could not save: ' + err.message, 'err'));
-}
-
-/* ============================================================
-   FOLDER PERMISSIONS (User / Role / Department)
-============================================================ */
-const PERM_KEYS = { user: 'users', role: 'roles', department: 'departments' };
-function permEntityOptions(kind){
-  if(kind === 'user') return usersData.filter(u => u.enabled !== false).map(u => ({ id: u.id, label: `${u.name}${u.department ? ' (' + u.department + ')' : ''}` }));
-  if(kind === 'role') return Object.entries(ROLE_LABELS).filter(([id]) => id !== 'admin').map(([id, name]) => ({ id, label: name }));
-  return mastersData.departmentMasters.filter(d => !d.parentId).map(d => ({ id: d.name, label: d.name }));
-}
-function openFolderPermModal(id){
-  const f = foldersById.get(id); if(!f) return;
-  const p = f.permissions || {};
-  permFolderId = id;
-  permDraft = { users: [...(p.users || [])], roles: [...(p.roles || [])], departments: [...(p.departments || [])] };
-  permEntity = 'user';
-  document.getElementById('fpmEntity').value = 'user';
-  document.getElementById('fpmPath').textContent = folderPath(id);
-  document.getElementById('fpmApplySub').checked = p.applyToSubfolders !== false;
-  renderPermLists();
-  openModal('folderPermModalOverlay');
-}
-function capturePermSelected(){
-  permDraft[PERM_KEYS[permEntity]] = Array.from(document.getElementById('fpmSel').options).map(o => o.value);
-}
-function onPermEntityChange(){
-  capturePermSelected();
-  permEntity = document.getElementById('fpmEntity').value;
-  renderPermLists();
-}
-function renderPermLists(){
-  const opts = permEntityOptions(permEntity);
-  const sel = new Set(permDraft[PERM_KEYS[permEntity]]);
-  document.getElementById('fpmAvail').innerHTML = opts.filter(o => !sel.has(o.id)).map(o => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.label)}</option>`).join('');
-  document.getElementById('fpmSel').innerHTML = [...sel].map(idv => {
-    const o = opts.find(x => x.id === idv);
-    return `<option value="${escapeHtml(idv)}">${escapeHtml(o ? o.label : idv)}</option>`;
-  }).join('');
-  const total = permDraft.users.length + permDraft.roles.length + permDraft.departments.length;
-  document.getElementById('fpmSummary').innerHTML = `Selected: <b>${permDraft.users.length}</b> user(s), <b>${permDraft.roles.length}</b> role(s), <b>${permDraft.departments.length}</b> department(s)` +
-    (total === 0 ? ' &mdash; <span style="color:var(--teal);">nothing selected, so this folder stays open to all users (unless a parent folder restricts it)</span>' : '');
-}
-function movePermEntities(dir){
-  if(dir === 'add') moveDualListbox('fpmAvail', 'fpmSel'); else moveDualListbox('fpmSel', 'fpmAvail');
-  capturePermSelected();
-  renderPermLists();
-}
-function submitFolderPerm(){
-  capturePermSelected();
-  const id = permFolderId;
-  db.collection('folders').doc(id).update({
-    permissions: { ...permDraft, applyToSubfolders: document.getElementById('fpmApplySub').checked },
-    updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-  }).then(() => { toast('Permissions saved.', 'ok'); closeModal('folderPermModalOverlay'); })
-    .catch(err => toast('Could not save: ' + err.message, 'err'));
-}
-
-/* ============================================================
-   SELECTS shared by Upload / Move / Reports / search
-============================================================ */
-function fillFolderSelect(selId, items, placeholder){
-  const sel = document.getElementById(selId);
-  if(!sel) return;
-  const prev = sel.value;
-  sel.innerHTML = `<option value="">${placeholder}</option>` + items.map(o => `<option value="${o.id}">${escapeHtml(o.path)}</option>`).join('');
-  if(prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
-}
-function populateFolderSelects(){
-  if(!currentUser) return;
-  const accessible = folderOptions(true);
-  const all = folderOptions(false);
-  fillFolderSelect('fFolder', accessible, 'Select folder&hellip;');
-  fillFolderSelect('mfDest', all, 'Select destination folder&hellip;');
-  fillFolderSelect('mfSource', [{ id: UNFILED, path: '(Unfiled — uploaded before folders)' }, ...all], 'Select source folder&hellip;');
-  fillFolderSelect('filterFolder', [{ id: UNFILED, path: '(Unfiled — uploaded before folders)' }, ...accessible], 'All folders');
-  fillFolderSelect('rfFolder', [{ id: UNFILED, path: '(Unfiled)' }, ...all], 'All folders');
-}
-
-/* ============================================================
-   ROOT FOLDER (admin)
-============================================================ */
-function renderRootFolderView(){
-  const body = document.getElementById('rootFolderTableBody');
-  if(!body || !currentUser) return;
-  const roots = childFolders(null);
-  if(!foldersLoaded){ body.innerHTML = `<tr><td colspan="6"><div class="empty-state"><b>Loading&hellip;</b></div></td></tr>`; return; }
-  const others = roots.filter(f => !linkedProjectMaster(f));
-  const note = document.getElementById('rootNonProjectNote');
-  if(note){
-    note.classList.toggle('hidden', !others.length);
-    note.innerHTML = others.length ? `<b>${others.length} root folder${others.length === 1 ? ' is' : 's are'} not a project:</b> ${others.map(f => escapeHtml(f.name)).join(', ')}.
-      <div style="margin-top:6px; font-size:13px;">Only project folders should be at the top. For each one, use <b>&#10142; Move into project</b> to put it inside a project folder, or delete it once it's empty. Nothing is moved or deleted automatically, so no files are lost.</div>` : '';
-  }
-  if(roots.length === 0){ body.innerHTML = `<tr><td colspan="6"><div class="empty-state"><div class="ic">&#128193;</div><b>No root folders yet</b><div>Add your projects in Masters &rarr; Project Master; each one gets its root folder automatically.</div></div></td></tr>`; return; }
-  roots.sort((a, b) => (linkedProjectMaster(a) ? 0 : 1) - (linkedProjectMaster(b) ? 0 : 1) || a.name.localeCompare(b.name));
-  body.innerHTML = roots.map(f => `<tr>
-    <td><span class="drawing-code">${fmtFolderNo(f.folderNo)}</span></td>
-    <td><span style="display:inline-flex; align-items:center; gap:8px;">${FOLDER_SVG}${escapeHtml(f.name)}${linkedProjectMaster(f) ? ' <span class="fm-tag project">Project</span>' : ' <span class="fm-tag restricted">Not a project</span>'}</span></td>
-    <td>${descendantIds(f.id).length}</td>
-    <td><span class="fm-tag ${isFolderRestricted(f.id) ? 'restricted' : 'open'}">${isFolderRestricted(f.id) ? 'Restricted' : 'Open'}</span></td>
-    <td>${escapeHtml(f.createdByName || '—')}</td>
-    <td style="text-align:right; white-space:nowrap;">
-      <button class="icon-btn-sm" onclick="openFmFolder('${f.id}')" title="Open">&#128194;</button>
-      ${linkedProjectMaster(f) ? '' : `<button class="btn btn-outline-orange btn-sm" onclick="openMoveRootModal('${f.id}')">&#10142; Move into project</button>
-      <button class="icon-btn-sm" onclick="openRenameFolderModal('${f.id}')" title="Rename">&#9999;&#65039;</button>
-      <button class="icon-btn-sm" onclick="deleteFolder('${f.id}')" title="Delete">&#128465;&#65039;</button>`}
-    </td></tr>`).join('');
-}
-// Put a hand-made (non-project) root folder inside a project folder.
-let mrFolderId = null;
-function openMoveRootModal(id){
-  const f = foldersById.get(id); if(!f || linkedProjectMaster(f)) return;
-  const targets = childFolders(null).filter(x => linkedProjectMaster(x)).sort((a, b) => a.name.localeCompare(b.name));
-  if(!targets.length){ toast('There are no project folders yet. Add a project in Masters → Project Master first.', 'err'); return; }
-  mrFolderId = id;
-  document.getElementById('mrInfo').innerHTML = `Folder: <b>${escapeHtml(f.name)}</b> &middot; ${descendantIds(id).length} subfolder(s)`;
-  document.getElementById('mrTarget').innerHTML = targets.map(t => `<option value="${t.id}">${escapeHtml(t.name)}</option>`).join('');
-  openModal('moveRootModalOverlay');
-}
-function submitMoveRoot(){
-  const f = foldersById.get(mrFolderId); if(!f) return;
-  const targetId = document.getElementById('mrTarget').value;
-  if(!targetId) return;
-  const clash = folderNameIssue(f.name, targetId, f.id);
-  if(clash){ toast(`${foldersById.get(targetId).name} already has a folder called "${f.name}". Rename one of them first.`, 'err'); return; }
-  const btn = document.getElementById('mrConfirmBtn'); btn.disabled = true;
-  db.collection('folders').doc(f.id).update({ parentId: targetId, updatedAt: firebase.firestore.FieldValue.serverTimestamp() })
-    .then(() => { fmExpanded.add(targetId); toast(`Moved: ${folderPath(f.id)}`, 'ok'); closeModal('moveRootModalOverlay'); })
-    .catch(err => toast('Could not move: ' + err.message, 'err'))
-    .finally(() => { btn.disabled = false; });
-}
-
-/* ============================================================
-   SET PARAMETER (admin)
-============================================================ */
-function fillSetParamForm(){
-  const set = (id, v) => { const el = document.getElementById(id); if(el) el.value = v; };
-  set('spAllowedExt', dmsParams.allowedExtensions);
-  set('spMaxSize', dmsParams.maxFileSizeMB);
-  set('spReviewTat', dmsParams.reviewTatDays);
-  set('spApprovalTat', dmsParams.approvalTatDays);
-  set('spFolderDigits', dmsParams.folderNoDigits);
-  const sg = document.getElementById('spSigSheet'); if(sg) sg.checked = dmsParams.signatureSheet !== false;
-}
-function saveDmsParams(ev){
-  if(ev) ev.preventDefault();
-  const num = (id, min, max) => { const v = Number(document.getElementById(id).value); return isFinite(v) ? Math.min(max, Math.max(min, v)) : null; };
-  const data = {
-    allowedExtensions: document.getElementById('spAllowedExt').value.split(',').map(s => s.trim().toLowerCase().replace(/^\./, '')).filter(Boolean).join(','),
-    maxFileSizeMB: num('spMaxSize', 0, 2048), reviewTatDays: num('spReviewTat', 0, 365),
-    approvalTatDays: num('spApprovalTat', 0, 365), folderNoDigits: num('spFolderDigits', 1, 12)
-  };
-  if(Object.values(data).some(v => v === null)){ toast('Please enter valid numbers.', 'err'); return false; }
-  const sg = document.getElementById('spSigSheet'); if(sg) data.signatureSheet = sg.checked;
-  db.collection('dmsSettings').doc('params').set(data, { merge: true })
-    .then(() => toast('Parameters saved.', 'ok'))
-    .catch(err => toast('Could not save: ' + err.message, 'err'));
-  return false;
-}
-
-/* ============================================================
-   EMAIL CONFIGURATION (admin)
-============================================================ */
-function fillEmailConfigForm(){
-  const el = id => document.getElementById(id);
-  if(!el('ecEnabled')) return;
-  el('ecEnabled').checked = !!emailConfig.enabled;
-  el('ecFromName').value = emailConfig.fromName || '';
-  el('ecFromAddress').value = emailConfig.fromAddress || '';
-  el('ecReplyTo').value = emailConfig.replyTo || '';
-  el('ecAppUrl').value = emailConfig.appUrl || '';
-  el('ecOnTask').checked = emailConfig.onTaskAssigned !== false;
-  el('ecOnRejected').checked = emailConfig.onRejected !== false;
-  el('ecOnPublished').checked = emailConfig.onPublished !== false;
-  el('ecOnSubscribed').checked = emailConfig.onSubscribedUpload !== false;
-}
-function saveEmailConfig(ev){
-  if(ev) ev.preventDefault();
-  const el = id => document.getElementById(id);
-  const data = {
-    enabled: el('ecEnabled').checked, fromName: el('ecFromName').value.trim(), fromAddress: el('ecFromAddress').value.trim(),
-    replyTo: el('ecReplyTo').value.trim(), appUrl: el('ecAppUrl').value.trim(),
-    onTaskAssigned: el('ecOnTask').checked, onRejected: el('ecOnRejected').checked,
-    onPublished: el('ecOnPublished').checked, onSubscribedUpload: el('ecOnSubscribed').checked
-  };
-  db.collection('dmsSettings').doc('email').set(data, { merge: true })
-    .then(() => toast('Email configuration saved.', 'ok'))
-    .catch(err => toast('Could not save: ' + err.message, 'err'));
-  return false;
-}
-function sendTestEmail(){
-  if(!currentUser.email){ toast('Your account has no email address.', 'err'); return; }
-  sendMailDoc([currentUser.email], 'MP DMS — test email', 'This is a test email from MP DMS Email Configuration. If you received it, email delivery is working.', { kind: 'test' })
-    .then(() => toast(`Test email queued for ${currentUser.email}. If it doesn't arrive in a minute, check the Trigger Email extension's logs.`, 'ok'));
-}
-
-/* ============================================================
-   REPORTS
-============================================================ */
-function openReport(which){
-  fmActiveReport = which; fmReportRows = null;
-  document.querySelectorAll('.report-row').forEach(r => r.classList.toggle('active', r.dataset.report === which));
-  const panel = document.getElementById('reportPanel');
-  if(which === 'files'){
-    panel.innerHTML = `
-      <div class="card panel" style="margin-bottom:14px;">
-        <h3 style="margin-bottom:12px;">Files Details</h3>
-        <div class="doc-filter-row">
-          <div class="field" style="margin-bottom:0; min-width:260px;"><label>Folder</label><select id="rfFolder"></select></div>
-          <div class="field" style="margin-bottom:0; min-width:auto;"><label>&nbsp;</label><label style="display:flex; align-items:center; gap:6px; font-weight:500; color:var(--text);"><input type="checkbox" id="rfIncludeSub" checked style="width:auto;"> Include subfolders</label></div>
-          <div class="field" style="margin-bottom:0;"><label>Status</label><select id="rfStatus"><option value="">All statuses</option>${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}">${escapeHtml(v)}</option>`).join('')}</select></div>
-          <div class="field" style="margin-bottom:0; min-width:140px;"><label>Uploaded From</label><input type="date" id="rfFrom"></div>
-          <div class="field" style="margin-bottom:0; min-width:140px;"><label>Uploaded To</label><input type="date" id="rfTo"></div>
-          <button class="btn btn-orange btn-sm" style="align-self:flex-end;" onclick="runFilesDetailsReport()">Run Report</button>
-          <button class="btn btn-ghost btn-sm" style="align-self:flex-end;" id="rfExportBtn" onclick="exportCurrentReport()" disabled>Export CSV</button>
+    <!-- ---------------- UPLOAD VIEW ---------------- -->
+    <!-- ---------------- FILES (FILE MANAGER) VIEW ---------------- -->
+    <div class="view active" id="filesView">
+      <div class="fm-wrap">
+        <div class="fm-tree-pane">
+          <div class="fm-tree-head"><input type="text" id="fmTreeSearch" placeholder="Search folders&hellip;" oninput="onFmTreeFilter(this.value)"></div>
+          <div class="fm-node fm-special" id="fmAllDocsNode" onclick="openFmAllDocs()"><span class="fm-caret"></span><span class="fm-special-ic">&#128196;</span><span class="fm-node-name">All Documents</span></div>
+          <div class="fm-tree-title"><span>Folders</span><button class="fm-link" onclick="openFmDashboard()">Home</button></div>
+          <div class="fm-tree" id="fmTree"><div class="master-empty">Loading&hellip;</div></div>
+        </div>
+        <div class="fm-main-pane">
+          <div class="fm-toolbar">
+            <input type="text" id="fmSearchInput" placeholder="Search files &mdash; drawing no., title, file name, project&hellip;" onkeydown="if(event.key==='Enter'){event.preventDefault(); fmQuickSearch();}">
+            <button class="btn btn-primary btn-sm" style="width:auto;" onclick="fmQuickSearch()">Go</button>
+            <button class="btn btn-ghost btn-sm" onclick="openAdvancedSearchModal()">Advanced Search</button>
+            <div class="fm-toplinks">
+              <button class="fm-link" onclick="toggleFmLinksPanel('quick')">My Quick Links</button>
+              <button class="fm-link" onclick="toggleFmLinksPanel('subs')">Subscribed Folders</button>
+            </div>
+          </div>
+          <div class="fm-pop hidden" id="fmLinksPanel"></div>
+          <div id="fmMain"></div>
+          <!-- All Documents (formerly the separate Documents page) -->
+          <div id="fmDocsPanel" class="hidden">
+            <div class="fm-section-head">
+              <h3>All Documents</h3>
+              <button class="fm-link" onclick="openFmDashboard()">&larr; Back</button>
+            </div>
+            <div class="fm-meta" style="margin-bottom:12px;">Every document you can access, across all folders. Click a row to open its approval timeline.</div>
+            <div class="auth-hint hidden" id="projMismatchBar" style="margin:0 0 12px; padding:10px 14px; border-radius:8px; border-left:4px solid var(--gold-bright, #E8892B); background:#FFF6EC;"></div>
+            <div class="doc-filter-row" style="margin-bottom:14px;">
+              <div class="field" style="margin-bottom:0; min-width:220px;"><label>Folder</label><select id="filterFolder" onchange="applyDocFilters()"><option value="">All folders</option></select></div>
+              <div class="field" style="margin-bottom:0;"><label>Project</label><select id="filterProject" onchange="applyDocFilters()"><option value="">All projects</option></select></div>
+              <div class="field" style="margin-bottom:0;"><label>Department</label><select id="filterDepartment" onchange="applyDocFilters()"><option value="">All departments</option></select></div>
+              <div class="field" style="margin-bottom:0;"><label>Document Category</label><select id="filterCategory" onchange="applyDocFilters()"><option value="">All document categories</option></select></div>
+              <div class="field" style="margin-bottom:0;"><label>Status</label><select id="filterStatus" onchange="applyDocFilters()"><option value="">All statuses</option></select></div>
+              <button class="btn btn-ghost btn-sm" style="align-self:flex-end;" onclick="clearDocFilters()">Clear filters</button>
+            </div>
+            <table class="fm-table">
+              <thead><tr><th>Drawing No.</th><th>Title</th><th>Folder</th><th>Project</th><th>Version</th><th>Status</th><th>Updated</th></tr></thead>
+              <tbody id="docsTableBody">
+                <tr><td colspan="7"><div class="empty-state"><b>Loading&hellip;</b></div></td></tr>
+              </tbody>
+            </table>
+            <div class="fm-empty-note hidden" id="docsLimitNote">Showing the 100 most recently updated documents. Use Search or Advanced Search to find older ones.</div>
+          </div>
         </div>
       </div>
-      <div class="card" id="reportResult"><div class="fm-empty-note" style="padding:20px;">Choose filters and click Run Report.</div></div>`;
-    populateFolderSelects();
-  } else {
-    panel.innerHTML = `
-      <div class="card panel" style="margin-bottom:14px; display:flex; align-items:center; justify-content:space-between;">
-        <h3>Folder Approver Details</h3>
-        <button class="btn btn-ghost btn-sm" id="rfExportBtn" onclick="exportCurrentReport()">Export CSV</button>
-      </div>
-      <div class="card" id="reportResult"></div>`;
-    runFolderApproverReport();
-  }
-}
-function runFilesDetailsReport(){
-  const crit = {
-    folderId: document.getElementById('rfFolder').value,
-    includeSub: document.getElementById('rfIncludeSub').checked,
-    status: document.getElementById('rfStatus').value,
-    from: document.getElementById('rfFrom').value, to: document.getElementById('rfTo').value
-  };
-  const out = document.getElementById('reportResult');
-  out.innerHTML = '<div class="fm-empty-note" style="padding:20px;">Running&hellip;</div>';
-  fetchAllDocuments().then(docs => {
-    const rows = docs.filter(d => canAccessDoc(d) && docMatchesCrit(d, crit))
-      .sort((a, b) => folderPath(a.folderId).localeCompare(folderPath(b.folderId)) || String(a.drawingNumber).localeCompare(String(b.drawingNumber)));
-    fmReportRows = {
-      filename: 'files-details.csv',
-      headers: ['Folder', 'Drawing No.', 'Title', 'File Name', 'Version', 'Revision', 'Status', 'Project', 'Department', 'Category', 'Uploaded By', 'Uploaded On', 'Last Updated'],
-      rows: rows.map(d => [folderPath(d.folderId), d.drawingNumber, d.title, d.currentFileName || '', 'v' + (d.currentVersionNo || 1), d.currentRevision || '',
-        STATUS_LABELS[d.status] || d.status, d.project, d.department, d.category, d.createdByName, fmtDay(d.createdAt), fmtDay(d.updatedAt)])
-    };
-    document.getElementById('rfExportBtn').disabled = rows.length === 0;
-    out.innerHTML = rows.length === 0 ? '<div class="fm-empty-note" style="padding:20px;">No files match these filters.</div>' :
-      `<div class="fm-report-count">${rows.length} file(s)</div><div style="overflow-x:auto;"><table class="fm-table"><thead><tr>${fmReportRows.headers.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>
-        ${rows.map((d, i) => `<tr onclick="openDocumentDetail('${d.id}')">${fmReportRows.rows[i].map((c, j) => `<td${j === 0 ? ' class="fm-file-cell"' : ''}>${escapeHtml(c == null ? '—' : c)}</td>`).join('')}</tr>`).join('')}
-      </tbody></table></div>`;
-  }).catch(err => { out.innerHTML = `<div class="fm-empty-note" style="padding:20px;">Could not run report: ${escapeHtml(err.message)}</div>`; });
-}
-function describePerms(p){
-  if(permCount(p) === 0) return 'Open';
-  const parts = [];
-  if((p.users || []).length) parts.push('Users: ' + p.users.map(userName).join(', '));
-  if((p.roles || []).length) parts.push('Roles: ' + p.roles.map(r => ROLE_LABELS[r] || r).join(', '));
-  if((p.departments || []).length) parts.push('Depts: ' + p.departments.join(', '));
-  return parts.join(' · ');
-}
-function runFolderApproverReport(){
-  const out = document.getElementById('reportResult');
-  if(!out) return;
-  const list = folderOptions(false).map(o => foldersById.get(o.id));
-  const rows = list.map(f => {
-    const src = folderWorkflowSource(f.id);
-    const own = src && src.id === f.id;
-    return [fmtFolderNo(f.folderNo), folderPath(f.id),
-      src ? (src.reviewers || []).map(userName).join(', ') : '', src ? (src.approvers || []).map(userName).join(', ') : '',
-      src ? (own ? 'Own' : 'Inherited from ' + folderPath(src.id)) : 'Document Category workflow',
-      describePerms(f.permissions), permCount(f.permissions) ? (f.permissions.applyToSubfolders !== false ? 'Yes' : 'No') : '—',
-      (f.subscribers || []).length];
-  });
-  fmReportRows = { filename: 'folder-approver-details.csv', headers: ['Folder No.', 'Folder', 'Reviewers', 'Approvers', 'Workflow Source', 'Permissions', 'Applies to Subfolders', 'Subscribers'], rows };
-  out.innerHTML = rows.length === 0 ? '<div class="fm-empty-note" style="padding:20px;">No folders yet.</div>' :
-    `<div class="fm-report-count">${rows.length} folder(s)</div><div style="overflow-x:auto;"><table class="fm-table"><thead><tr>${fmReportRows.headers.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>
-      ${rows.map((r, i) => `<tr onclick="openFmFolder('${list[i].id}')">${r.map(c => `<td>${escapeHtml(c === '' ? '—' : c)}</td>`).join('')}</tr>`).join('')}
-    </tbody></table></div>`;
-}
-function exportCurrentReport(){
-  if(!fmReportRows || !fmReportRows.rows.length){ toast('Run the report first.', 'err'); return; }
-  downloadCsv(fmReportRows.filename, fmReportRows.headers, fmReportRows.rows);
-}
-
-/* ============================================================
-   ALERTS — overdue reviews / approvals
-============================================================ */
-function renderAlerts(){
-  const panel = document.getElementById('alertsPanel');
-  if(!panel || !currentUser) return;
-  const me = currentUser.uid;
-  const all = [...queueMap.values()].filter(v => {
-    if(!isOverdue(v)) return false;
-    if(fmIsAdmin()) return true;
-    return v.uploadedBy === me || stepIsMine(v);
-  }).sort((a, b) => stageStartMs(a) - stageStartMs(b));
-  const reviews = all.filter(v => v.status === 'pending_review').length;
-  const approvals = all.filter(v => v.status === 'pending_approval').length;
-  const mineCount = all.filter(stepIsMine).length;
-  const assignees = v => (v.steps || []).filter(s => s.stage === v.currentStage && s.decision === 'pending')
-    .map(s => s.uid ? userName(s.uid) : (ROLE_LABELS[s.role] || s.role)).join(', ');
-  panel.innerHTML = `
-    <div class="stat-row">
-      <div class="stat-card accent-red"><div class="num">${all.length}</div><div class="lbl">Overdue items${fmIsAdmin() ? ' (all users)' : ''}</div></div>
-      <div class="stat-card accent-gold"><div class="num">${reviews}</div><div class="lbl">Overdue reviews (TAT ${Number(dmsParams.reviewTatDays)} d)</div></div>
-      <div class="stat-card accent-gold"><div class="num">${approvals}</div><div class="lbl">Overdue approvals (TAT ${Number(dmsParams.approvalTatDays)} d)</div></div>
-      <div class="stat-card accent-teal"><div class="num">${mineCount}</div><div class="lbl">Waiting on me</div></div>
     </div>
-    <div class="card">
-      ${all.length === 0 ? `<div class="empty-state"><div class="ic">&#9989;</div><b>No overdue files</b><div>Alerts lists files that have been waiting <b>longer than the TAT</b> &mdash; Review ${Number(dmsParams.reviewTatDays)} day(s), Approval ${Number(dmsParams.approvalTatDays)} day(s) (Configurations &rarr; Set Parameter).<br>Right now <b>${queueMap.size}</b> file(s) are in review/approval and none of them is overdue.</div></div>` :
-      `<table class="fm-table"><thead><tr><th>Drawing No.</th><th>Title</th><th>Folder</th><th>Stage</th><th>Waiting On</th><th>Days</th><th></th></tr></thead><tbody>
-        ${all.map(v => {
-          const days = Math.floor((Date.now() - stageStartMs(v)) / 86400000);
-          const canRemind = fmIsAdmin() || v.uploadedBy === me;
-          return `<tr onclick="openDocumentDetail('${v.docId}')">
-            <td><span class="drawing-code">${escapeHtml(v.docDrawingNumber || '—')}</span></td>
-            <td>${escapeHtml(v.docTitle || '—')}</td>
-            <td>${escapeHtml(v.docFolderId ? folderPath(v.docFolderId) : '—')}</td>
-            <td><span class="badge st-${v.status}"><span class="dot"></span>${escapeHtml(STATUS_LABELS[v.status] || v.status)}</span></td>
-            <td>${escapeHtml(assignees(v) || '—')}</td>
-            <td><span class="overdue-tag">${days}</span></td>
-            <td style="text-align:right;">${canRemind ? `<button class="btn btn-outline-orange btn-sm" onclick="event.stopPropagation(); remindPending('${v.docId}','${v.id}')">Send reminder</button>` : ''}</td>
-          </tr>`;
-        }).join('')}</tbody></table>`}
-    </div>`;
-}
-function remindPending(docId, versionId){
-  const v = queueMap.get(versionId); if(!v) return;
-  const pending = (v.steps || []).filter(s => s.stage === v.currentStage && s.decision === 'pending');
-  const days = Math.floor((Date.now() - stageStartMs(v)) / 86400000);
-  notifyTask(pending, `Reminder: ${v.docDrawingNumber} — ${v.docTitle} has been waiting ${days} day(s) for your action.`, docId);
-  toast('Reminder sent.', 'ok');
+
+    <!-- ---------------- MASTERS (one page, pick a master table) ---------------- -->
+    <div class="view" id="mastersView">
+      <div class="view-head"><h2>Master Tables</h2></div>
+      <div class="card panel picker-bar">
+        <label for="mastersPicker">Master Table <span style="color:var(--red);">*</span></label>
+        <select id="mastersPicker" onchange="goSubView('mastersView')"></select>
+        <button class="btn btn-primary btn-sm" style="width:auto;" onclick="goSubView('mastersView')">Go</button>
+      </div>
+      <div class="subview-empty" id="mastersEmpty">Select a master table to view and edit its data.</div>
+      <div id="mastersHost"></div>
+    </div>
+
+    <!-- ---------------- CONFIGURATIONS (one page, pick a configuration) ---------------- -->
+    <div class="view" id="configView">
+      <div class="view-head"><h2>Configurations</h2></div>
+      <div class="card cfg-tabs-card">
+        <div class="cfg-tabs" id="configTabs"></div>
+        <div class="cfg-pills" id="configPills"></div>
+      </div>
+      <div class="subview-empty" id="configEmpty">Choose a page above.</div>
+      <div id="configHost"></div>
+    </div>
+
+    <!-- ---------------- DOCUMENT PAGE (#doc=<id>) ---------------- -->
+    <div class="view" id="docDetailView">
+      <div class="doc-page-head">
+        <button class="btn btn-ghost btn-sm" onclick="closeDocPage()">&larr; Back</button>
+        <h2 id="detailTitle">Document</h2>
+        <a class="fm-link" id="detailNewTab" href="#" target="_blank" rel="noopener" title="Open this document in a new browser tab">Open in new tab &#8599;</a>
+      </div>
+      <div id="detailBody"></div>
+    </div>
+
+    <!-- ---------------- REPORTS VIEW ---------------- -->
+    <div class="view" id="fmReportsView">
+      <div class="view-head"><h2>Reports</h2></div>
+      <div class="view-sub">File and folder reports. Click a report name to run it; every report can be exported to CSV (opens in Excel).</div>
+      <div class="card" style="margin-bottom:16px;">
+        <table>
+          <thead><tr><th style="width:160px;">Category</th><th>Report Name</th><th>Report Description</th></tr></thead>
+          <tbody>
+            <tr class="report-row" data-report="files" onclick="openReport('files')"><td>Management</td><td><a>Files Details</a></td><td>This report will display the files details &mdash; folder, drawing no., version, status, uploader and dates.</td></tr>
+            <tr class="report-row" data-report="approvers" onclick="openReport('approvers')"><td></td><td><a>Folder Approver Details</a></td><td>This report will display the Folder Approver and Reviewer details, with each folder's permissions.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div id="reportPanel"></div>
+    </div>
+
+    <!-- ---------------- ALERTS VIEW ---------------- -->
+    <div class="view" id="alertsView">
+      <div class="view-head"><h2>Alerts</h2></div>
+      <div class="view-sub">Files waiting longer than their review/approval turnaround time (TAT, from Set Parameter).</div>
+      <div id="alertsPanel"></div>
+    </div>
+
+    <!-- ---------------- ROOT FOLDER VIEW (admin) ---------------- -->
+    <div class="view" id="rootFolderView">
+      <div class="view-head"><h2>Root Folder</h2><button class="btn btn-orange" onclick="switchView('projectsMasterView')">+ Add Project (Project Master)</button></div>
+      <div class="view-sub">Top-level folders of the file tree. <b>Root folders are created only from projects:</b> every project in Masters &rarr; Project Master gets a root folder with its name automatically (sub-items such as towers become subfolders), and renaming the project renames the folder. To add a root folder, add a project. Open a folder to add subfolders (e.g. Design, ENGG, LEGAL), set its reviewers/approvers (Properties) and who can see it (Permissions).</div>
+      <div class="card panel hidden" id="rootNonProjectNote" style="margin-bottom:14px; border-left:4px solid var(--gold-bright, #E8892B);"></div>
+      <div class="card">
+        <table>
+          <thead><tr><th>Folder No.</th><th>Name</th><th>Subfolders</th><th>Access</th><th>Created By</th><th></th></tr></thead>
+          <tbody id="rootFolderTableBody"><tr><td colspan="6"><div class="empty-state"><b>Loading&hellip;</b></div></td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- ---------------- SET PARAMETER VIEW (admin) ---------------- -->
+    <div class="view" id="setParamView">
+      <div class="view-head"><h2>Set Parameter</h2></div>
+      <div class="view-sub">System-wide file manager settings.</div>
+      <div class="card panel" style="max-width:760px;">
+        <form onsubmit="return saveDmsParams(event)">
+          <div class="upload-grid">
+            <div class="field full"><label>Allowed file types (comma-separated extensions)</label><input type="text" id="spAllowedExt" placeholder="pdf,dwg,jpg,docx,xlsx"><div class="auth-hint" style="margin-top:5px;">Leave empty to allow any file type.</div></div>
+            <div class="field"><label>Maximum file size (MB)</label><input type="number" id="spMaxSize" min="0" max="2048"><div class="auth-hint" style="margin-top:5px;">0 = no limit.</div></div>
+            <div class="field"><label>Folder number digits</label><input type="number" id="spFolderDigits" min="1" max="12"><div class="auth-hint" style="margin-top:5px;">e.g. 7 shows folder 31 as 0000031.</div></div>
+            <div class="field"><label>Review TAT (days)</label><input type="number" id="spReviewTat" min="0" max="365"></div>
+            <div class="field"><label>Approval TAT (days)</label><input type="number" id="spApprovalTat" min="0" max="365"></div>
+            <div class="field full"><label class="check-row" style="margin:0;"><input type="checkbox" id="spSigSheet"> Add a signature sheet (names, roles, dates &amp; signatures of everyone who approved) as the first page of published PDF/image files</label></div>
+            <div class="full"><button class="btn btn-orange" type="submit">Save Parameters</button></div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- ---------------- EMAIL CONFIGURATION VIEW (admin) ---------------- -->
+    <div class="view" id="emailConfigView">
+      <div class="view-head"><h2>Email Configuration</h2></div>
+      <div class="view-sub">Email alerts alongside the in-app notifications.</div>
+      <div class="setup-banner" style="max-width:760px;">Emails are sent by the Firebase <b>Trigger Email</b> extension (Firebase console &rarr; Extensions &rarr; "Trigger Email from Firestore", collection <b>mail</b>, with your company SMTP details). Until it's installed, emails are only queued in the <b>mail</b> collection, not sent.</div>
+      <div class="card panel" style="max-width:760px;">
+        <form onsubmit="return saveEmailConfig(event)">
+          <label class="check-row" style="font-weight:600;"><input type="checkbox" id="ecEnabled"> Send email alerts</label>
+          <div class="upload-grid" style="margin-top:10px;">
+            <div class="field"><label>Sender name</label><input type="text" id="ecFromName" placeholder="MP DMS"></div>
+            <div class="field"><label>Sender address <span style="font-weight:400;">(optional)</span></label><input type="email" id="ecFromAddress" placeholder="dms@mpdevelopers.com"></div>
+            <div class="field"><label>Reply-to <span style="font-weight:400;">(optional)</span></label><input type="email" id="ecReplyTo"></div>
+            <div class="field"><label>App link in emails <span style="font-weight:400;">(optional)</span></label><input type="url" id="ecAppUrl" placeholder="https://&hellip;/dms/"></div>
+          </div>
+          <div class="form-section-title" style="margin-top:6px;">Send an email when</div>
+          <label class="check-row"><input type="checkbox" id="ecOnTask"> A file needs someone's review or approval (and reminders from Alerts)</label>
+          <label class="check-row"><input type="checkbox" id="ecOnRejected"> An uploader's file is rejected</label>
+          <label class="check-row"><input type="checkbox" id="ecOnPublished"> An uploader's file is approved &amp; published</label>
+          <label class="check-row"><input type="checkbox" id="ecOnSubscribed"> A file is added to a folder someone subscribed to</label>
+          <div style="display:flex; gap:10px; margin-top:14px;">
+            <button class="btn btn-orange" type="submit">Save</button>
+            <button class="btn btn-ghost" type="button" onclick="sendTestEmail()">Send test email to me</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- ---------------- MOVE FILE LOCATION VIEW (admin) ---------------- -->
+    <div class="view" id="moveFilesView">
+      <div class="view-head"><h2>Moving Location For Historic Files</h2></div>
+      <div class="view-sub">Move every file uploaded to one folder within a date range into another folder. Use <b>(Unfiled)</b> as the source to file documents uploaded before folders existed.</div>
+      <div class="card panel">
+        <div class="upload-grid" style="max-width:none;">
+          <div class="field"><label>From Date <span style="color:var(--red);">*</span></label><input type="date" id="mfFrom" onchange="loadMoveCandidates()"></div>
+          <div class="field"><label>To Date <span style="color:var(--red);">*</span></label><input type="date" id="mfTo" onchange="loadMoveCandidates()"></div>
+          <div class="field"><label>Files Source Path <span style="color:var(--red);">*</span></label><select id="mfSource" onchange="loadMoveCandidates()"></select></div>
+          <div class="field"><label>Files Destination Path</label><select id="mfDest"></select></div>
+          <div class="field"><label>Total Files</label><div style="font-size:15px; font-weight:700; color:var(--gold-bright); padding-top:6px;" id="mfTotal">0</div></div>
+          <div class="field" style="display:flex; align-items:flex-end;"><button class="btn btn-primary" style="width:auto;" id="mfGoBtn" onclick="runMoveFiles()">Go</button></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ---------------- IMPORT OLD DOCUMENTS VIEW (admin) ---------------- -->
+    <div class="view" id="importDocsView">
+      <div class="view-head"><h2>Import Old Documents</h2></div>
+      <div class="view-sub">Bring old files into DMS as <b>Published</b>. They skip review and approval, and no one is notified. Choose a folder from your computer and its subfolders are recreated in DMS. The Audit Trail shows each file as <i>Imported as Published</i> by you.</div>
+      <div class="card panel" style="margin-bottom:14px;">
+        <div class="upload-grid" style="max-width:none;">
+          <div class="field"><label>Import into (DMS folder) <span style="color:var(--red);">*</span></label><select id="imDest" onchange="imRenderPreview()"></select></div>
+          <div class="field"><label>Files from your computer <span style="color:var(--red);">*</span></label>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-outline-orange btn-sm" onclick="document.getElementById('imDirInput').click()">&#128193; Choose a folder&hellip;</button>
+              <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('imFileInput').click()">Choose files&hellip;</button>
+            </div>
+            <input type="file" id="imDirInput" webkitdirectory directory multiple hidden onchange="imFilesChosen(this)">
+            <input type="file" id="imFileInput" multiple hidden onchange="imFilesChosen(this)">
+            <div class="fm-muted" style="font-size:12px; margin-top:6px;" id="imPicked">Nothing chosen yet.</div>
+          </div>
+          <div class="field"><label>Project</label><select id="imProject" onchange="imRenderPreview()"><option value="">(Taken from the DMS folder)</option></select></div>
+          <div class="field"><label>Department</label><select id="imDepartment"><option value="">(Leave blank)</option></select></div>
+          <div class="field"><label>Document Category</label><select id="imCategory"><option value="">(Leave blank)</option></select></div>
+          <div class="field"><label>Revision</label><input type="text" id="imRevision" placeholder="Optional, e.g. R0"></div>
+          <div class="field"><label>Drawing / Document No.</label>
+            <select id="imDocNo" onchange="imRenderPreview()">
+              <option value="prefix">Start of the file name (up to the first space)</option>
+              <option value="name">Whole file name (without extension)</option>
+              <option value="blank">Leave blank</option>
+            </select></div>
+        </div>
+        <label class="im-check"><input type="checkbox" id="imKeepTop" checked onchange="imRenderPreview()"> Create the chosen folder itself inside the DMS folder (untick to put its contents straight in)</label>
+        <label class="im-check"><input type="checkbox" id="imSkipDup" checked> Skip files already in the same DMS folder with the same file name (safe to run again)</label>
+        <label class="im-check"><input type="checkbox" id="imIgnoreLimits" onchange="imRenderPreview()"> Ignore the file-type and size limits in Set Parameter for this import</label>
+      </div>
+      <div class="card panel hidden" id="imSummaryCard" style="margin-bottom:14px;">
+        <div id="imSummary" style="font-size:13.5px;"></div>
+        <div class="hidden" id="imProgWrap" style="margin-top:12px;">
+          <div style="height:8px; background:var(--bg); border-radius:6px; overflow:hidden;"><div id="imProgBar" style="height:100%; width:0; background:var(--gold-bright, #E8892B); transition:width .2s;"></div></div>
+          <div class="fm-muted" style="font-size:12px; margin-top:6px;" id="imProgText"></div>
+        </div>
+        <div style="display:flex; gap:10px; margin-top:14px; flex-wrap:wrap;">
+          <button class="btn btn-primary" style="width:auto;" id="imStartBtn" onclick="startImport()">Start import</button>
+          <button class="btn btn-ghost hidden" id="imStopBtn" onclick="stopImport()">Stop</button>
+          <button class="btn btn-ghost" id="imClearBtn" onclick="clearImport()">Clear</button>
+        </div>
+      </div>
+      <div class="card hidden" id="imTableCard">
+        <table>
+          <thead><tr><th style="width:50px;">#</th><th>File &rarr; DMS location</th><th style="width:90px;">Size</th><th style="width:200px;">Status</th></tr></thead>
+          <tbody id="imTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- ---------------- TRANSFER RIGHTS VIEW (admin) ---------------- -->
+    <div class="view" id="transferRightsView">
+      <div class="view-head"><h2>Transfer Rights</h2></div>
+      <div class="view-sub">Hand an employee's folder permissions, reviewer/approver duties, subscriptions and pending tasks to someone else (e.g. when they leave or change roles).</div>
+      <div class="card panel" style="margin-bottom:14px;">
+        <div style="display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap;">
+          <div class="field" style="min-width:320px; margin-bottom:0;"><label>Employee Name <span style="color:var(--red);">*</span></label><select id="trFrom"></select></div>
+          <button class="btn btn-primary" style="width:auto;" onclick="loadTransferRights()">Go</button>
+        </div>
+      </div>
+      <div class="hidden" id="trResult">
+        <div class="card panel" style="margin-bottom:14px;">
+          <div style="display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap;">
+            <div class="field" style="min-width:320px; margin-bottom:0;"><label>Transfer Rights To <span style="color:var(--red);">*</span></label><select id="trTo"></select></div>
+            <button class="btn btn-orange" onclick="submitTransferRights()">Transfer</button>
+          </div>
+          <div style="margin-top:12px; font-size:13px;" id="trTasksNote"></div>
+        </div>
+        <div class="card">
+          <table>
+            <thead><tr><th style="width:40px;"><input type="checkbox" id="trAllCb" checked style="width:auto;" onchange="toggleAllTransfer(this)"></th><th>Folder Name</th><th>Rights</th></tr></thead>
+            <tbody id="trTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- ---------------- MANAGE USERS VIEW (admin only) ---------------- -->
+    <div class="view" id="usersView">
+      <div class="view-head"><h2>Manage Users</h2><div style="display:flex; gap:8px;"><button class="btn btn-outline-orange" onclick="openBulkUpload('users')">&#8679; Bulk Upload</button><button class="btn btn-teal" onclick="openCreateUserModal()">+ Create User</button></div></div>
+      <div class="view-sub">Create accounts and enable/disable access. There's no public self-registration &mdash; this is the only way new accounts get created.</div>
+      <div class="card">
+        <table>
+          <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Department</th><th>Signature</th><th>Status</th><th></th></tr></thead>
+          <tbody id="usersTableBody">
+            <tr><td colspan="7"><div class="empty-state"><b>Loading&hellip;</b></div></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- ---------------- MANAGE PROJECTS VIEW (admin only) ---------------- -->
+    <div class="view" id="projectsMasterView">
+      <div class="view-head"><h2>Manage Projects</h2><div style="display:flex; gap:8px;"><button class="btn btn-outline-orange" onclick="openBulkUpload('projectMasters')">&#8679; Bulk Upload</button><button class="btn btn-teal" onclick="openCreateMasterModal('projectMasters')">+ Create Project</button></div></div>
+      <div class="view-sub">Feeds the Project dropdown on Upload and the document filters. <b>Each project automatically gets a folder in Files</b>, and each sub-item gets a subfolder inside it. Click an entry to expand and add sub-items (e.g. towers/blocks) under it. Entries in use by an existing document can't be edited or deleted.</div>
+      <div class="card panel" style="max-width:640px;" id="projectsMasterPanel"></div>
+    </div>
+
+    <!-- ---------------- MANAGE DEPARTMENTS VIEW (admin only) ---------------- -->
+    <div class="view" id="departmentsMasterView">
+      <div class="view-head"><h2>Manage Departments</h2><div style="display:flex; gap:8px;"><button class="btn btn-outline-orange" onclick="openBulkUpload('departmentMasters')">&#8679; Bulk Upload</button><button class="btn btn-teal" onclick="openCreateMasterModal('departmentMasters')">+ Create Department</button></div></div>
+      <div class="view-sub">Feeds the Department dropdown on Upload, Create User, and the Documents filter. Entries in use can't be edited or deleted.</div>
+      <div class="card panel" style="max-width:640px;" id="departmentsMasterPanel"></div>
+    </div>
+
+    <!-- ---------------- MANAGE CATEGORIES VIEW (admin only) ---------------- -->
+    <div class="view" id="categoriesMasterView">
+      <div class="view-head"><h2>Manage Document Categories</h2><div style="display:flex; gap:8px;"><button class="btn btn-outline-orange" onclick="openBulkUpload('categoryMasters')">&#8679; Bulk Upload</button><button class="btn btn-teal" onclick="openCreateMasterModal('categoryMasters')">+ Create Document Category</button></div></div>
+      <div class="view-sub">Feeds the Document Category dropdown on Upload, Import and the Documents filter. <b>Click &#127970; Departments on a category to choose which departments it belongs to</b>; Upload then shows only the categories of the department picked. A category with no departments set is shown for every department. Click an entry to add sub-items (e.g. document types). Entries in use can't be renamed or deleted.</div>
+      <div class="card panel" style="max-width:640px;" id="categoriesMasterPanel"></div>
+    </div>
+
+
+    <!-- ---------------- MANAGE ROLES VIEW (admin only) ---------------- -->
+    <div class="view" id="rolesMasterView">
+      <div class="view-head"><h2>Manage Roles</h2><div style="display:flex; gap:8px;"><button class="btn btn-outline-orange" onclick="openBulkUpload('roleMasters')">&#8679; Bulk Upload</button><button class="btn btn-teal" onclick="openCreateRoleModal()">+ Create Role</button></div></div>
+      <div class="view-sub">Feeds the Role dropdown on Create User and Workflow Configuration. Renaming a role is always safe (accounts reference the role by ID, not name) &mdash; but a role assigned to an existing user or workflow step can't be deleted. <b>Admin</b> is a built-in role and can't be edited or removed.</div>
+      <div class="card panel" style="max-width:640px;" id="rolesMasterPanel"></div>
+    </div>
+
+    <!-- ---------------- WORKFLOW CONFIGURATION VIEW (admin only) ---------------- -->
+    <div class="view" id="workflowConfigView">
+      <div class="view-head"><h2>Workflow Configuration</h2></div>
+      <div class="view-sub">Configure the document approval workflows. Changes only apply to documents uploaded <b>after</b> saving.</div>
+
+      <div id="wfPanelDms">
+        <div class="view-sub" style="margin-bottom:12px;">One workflow per Document Category &mdash; click a category to configure it directly. No manual ordering needed: add mappings with a Role, a From Status, and a To Status, and the sequence is worked out by matching each step&rsquo;s To Status to the next step&rsquo;s From Status. Steps sharing a From Status run in parallel.</div>
+        <div class="card panel" id="workflowConfigPanel"></div>
+      </div>
+
+    </div>
+
+    <!-- ---------------- STATUS LABELS VIEW (admin only) ---------------- -->
+    <div class="view" id="statusConfigView">
+      <div class="view-head"><h2>Status Labels</h2><button class="btn btn-teal" onclick="openCreateStatusModal()">+ Create Status</button></div>
+      <div class="view-sub">The 5 built-in statuses drive the real document lifecycle &mdash; you can rename their display text but not remove them. Custom statuses are additional reference values usable in Workflow Configuration's From/To Status mappings.</div>
+      <div class="card panel" id="statusConfigPanel"></div>
+    </div>
+
+    <!-- ---------------- PAGE ACCESS VIEW (admin only) ---------------- -->
+    <!-- ---------------- USER ACCESS VIEW (admin only) ---------------- -->
+    <div class="view" id="userAccessView">
+      <div class="view-head"><h2>User Access</h2></div>
+      <div class="view-sub">Select a user to configure their roles, project assignments, and page access in one place. <b>Admin</b> always has full access and is not listed here.</div>
+      <div class="card panel" style="margin-bottom:16px;">
+        <div class="field" style="max-width:360px; margin-bottom:0;">
+          <label>User</label>
+          <select id="uaUserSelect" onchange="renderUserAccessPanel()"><option value="">Select a user&hellip;</option></select>
+        </div>
+      </div>
+      <div id="uaPanel"></div>
+    </div>
+
+  </div>
+</div>
+
+<div class="notif-panel" id="notifPanel">
+  <div class="notif-panel-head">Notifications</div>
+  <div id="notifList"></div>
+</div>
+
+<!-- ---------------- DOCUMENT DETAIL MODAL ---------------- -->
+
+<!-- ---------------- DECISION MODAL (approve/reject remarks) ---------------- -->
+<div class="modal-overlay" id="decisionModalOverlay">
+  <div class="modal">
+    <div class="modal-head"><h3 id="decisionTitle">Step Decision</h3><button class="modal-close" onclick="closeModal('decisionModalOverlay')">&times;</button></div>
+    <div class="modal-body">
+      <p id="decisionDesc" style="font-size:13px; color:var(--text-muted); margin-top:0;"></p>
+      <div class="field hidden" id="signatureField">
+        <label class="check-row" style="align-items:flex-start; background:var(--gold-soft); border:1px solid #F7B98C; border-radius:8px; padding:11px 12px; margin:0; font-weight:500; line-height:1.45;">
+          <input type="checkbox" id="signatureConfirm" style="margin-top:3px;">
+          <span id="signatureText">I confirm I am approving and publishing this document. This is recorded as my digital signature.</span>
+        </label>
+      </div>
+      <div class="field">
+        <label id="remarksLabel">Remarks</label>
+        <textarea id="decisionRemarks" rows="3" placeholder="Optional comments&hellip;"></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal('decisionModalOverlay')">Cancel</button>
+      <button class="btn" id="decisionConfirmBtn">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- RESUBMIT MODAL ---------------- -->
+<div class="modal-overlay" id="resubmitModalOverlay">
+  <div class="modal">
+    <div class="modal-head"><h3 id="resubTitle">Submit Revised Version</h3><button class="modal-close" onclick="closeModal('resubmitModalOverlay')">&times;</button></div>
+    <div class="modal-body">
+      <div class="auth-hint hidden" id="resubNote" style="margin:0 0 12px;"></div>
+      <div class="field"><label>New file</label>
+        <label class="dropzone" id="resubDropzone" for="resubFileInput">
+          <div id="resubDzText"><strong>Click to choose a file</strong></div>
+          <div id="resubFilePillWrap"></div>
+        </label>
+        <input type="file" id="resubFileInput" class="hidden">
+      </div>
+      <div class="field"><label>New revision label</label><input type="text" id="resubRevision" placeholder="e.g., Rev-B"></div>
+      <div class="progress-wrap" id="resubProgressWrap"><div class="progress-bar" id="resubProgressBar"></div></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal('resubmitModalOverlay')">Cancel</button>
+      <button class="btn btn-teal" id="resubmitConfirmBtn" onclick="submitResubmission()">Submit Revised Version</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- CREATE USER MODAL (admin only) ---------------- -->
+<div class="modal-overlay" id="createUserModalOverlay" data-protected="true">
+  <div class="modal">
+    <div class="modal-head"><h3>Create User</h3><button class="modal-close" onclick="closeCreateUserModal()">&times;</button></div>
+    <div class="modal-body">
+      <div class="field"><label>Full name</label><input type="text" id="newUserName"></div>
+      <div class="field"><label>Email</label><input type="email" id="newUserEmail" autocomplete="off"></div>
+      <div class="field"><label>Temporary password</label><input type="text" id="newUserPassword" minlength="6" placeholder="At least 6 characters"></div>
+      <div class="field">
+        <label>Role</label>
+        <select id="newUserRole">
+          <option value="">Select role&hellip;</option>
+        </select>
+      </div>
+      <div class="field"><label>Department <span style="font-weight:400; color:var(--text-muted);">(optional)</span></label>
+        <select id="newUserDept"><option value="">Select department&hellip; (or leave blank)</option></select>
+      </div>
+      <div class="field">
+        <label>Additional Roles <span style="font-weight:400; color:var(--text-muted);">(optional)</span></label>
+        <div class="dual-listbox">
+          <div class="dual-listbox-col"><label>Available</label><select id="newUserRolesAvailable" multiple></select></div>
+          <div class="dual-listbox-buttons">
+            <button type="button" onclick="moveDualListbox('newUserRolesAvailable','newUserRolesSelected')">&gt;</button>
+            <button type="button" onclick="moveDualListbox('newUserRolesSelected','newUserRolesAvailable')">&lt;</button>
+          </div>
+          <div class="dual-listbox-col"><label>Selected</label><select id="newUserRolesSelected" multiple></select></div>
+        </div>
+        <div class="auth-hint">Someone can hold their main Role above plus any of these &mdash; their access becomes the combination of all of them.</div>
+      </div>
+      <div class="auth-hint" style="margin-top:0;">Share the email and temporary password with them directly &mdash; there's no automated invite email in this build. They can sign in right away.</div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeCreateUserModal()">Cancel</button>
+      <button class="btn btn-teal" id="createUserConfirmBtn" onclick="submitCreateUser()">Create User</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- CREATE STATUS MODAL (admin only) ---------------- -->
+<div class="modal-overlay" id="createStatusModalOverlay">
+  <div class="modal">
+    <div class="modal-head"><h3>Create Status</h3><button class="modal-close" onclick="closeModal('createStatusModalOverlay')">&times;</button></div>
+    <div class="modal-body">
+      <div class="field"><label>Status name</label><input type="text" id="createStatusName" placeholder="e.g. Under Legal Review" onkeydown="if(event.key==='Enter'){event.preventDefault(); submitCreateStatus();}"></div>
+      <div class="auth-hint">This becomes available as a From/To Status option in Workflow Configuration mappings &mdash; it's a reference label, not an actual state a document can be in.</div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal('createStatusModalOverlay')">Cancel</button>
+      <button class="btn btn-teal" onclick="submitCreateStatus()">Create Status</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- DOCUMENT SUBMITTED SUCCESS MODAL ---------------- -->
+<div class="modal-overlay" id="docSubmittedModalOverlay" style="z-index:9999;">
+  <div class="modal" style="max-width:420px; text-align:center;">
+    <div class="modal-body" style="padding:36px 32px 24px;">
+      <div style="font-size:52px; margin-bottom:16px;">&#9989;</div>
+      <h2 style="margin:0 0 10px; font-size:22px; color:var(--navy);">Document Submitted!</h2>
+      <div id="docSubmittedDetails" style="font-size:14px; color:var(--text-muted); margin-bottom:24px;"></div>
+      <button class="btn btn-orange" style="width:100%; padding:12px;" onclick="closeDocSubmittedModal()">OK</button>
+    </div>
+  </div>
+</div>
+
+
+<!-- ---------------- EDIT USER MODAL (admin only) ---------------- -->
+<div class="modal-overlay" id="editUserModalOverlay">
+  <div class="modal">
+    <div class="modal-head"><h3>Edit User</h3><button class="modal-close" onclick="closeModal('editUserModalOverlay')">&times;</button></div>
+    <div class="modal-body">
+      <div class="field"><label>Full name</label><input type="text" id="editUserName"></div>
+      <div class="field"><label>Email <span style="font-weight:400; color:var(--text-muted);">(can't be changed here)</span></label>
+        <input type="email" id="editUserEmail" disabled style="background:var(--bg); color:var(--text-muted);">
+      </div>
+      <div class="field"><label>Role</label><select id="editUserRole"></select></div>
+      <div class="field"><label>Department <span style="font-weight:400; color:var(--text-muted);">(optional)</span></label>
+        <select id="editUserDept"><option value="">Select department&hellip; (or leave blank)</option></select>
+      </div>
+      <div class="field">
+        <label>Additional Roles <span style="font-weight:400; color:var(--text-muted);">(optional)</span></label>
+        <div class="dual-listbox">
+          <div class="dual-listbox-col"><label>Available</label><select id="editUserRolesAvailable" multiple></select></div>
+          <div class="dual-listbox-buttons">
+            <button type="button" onclick="moveDualListbox('editUserRolesAvailable','editUserRolesSelected')">&gt;</button>
+            <button type="button" onclick="moveDualListbox('editUserRolesSelected','editUserRolesAvailable')">&lt;</button>
+          </div>
+          <div class="dual-listbox-col"><label>Selected</label><select id="editUserRolesSelected" multiple></select></div>
+        </div>
+        <div class="auth-hint">They hold their main Role above plus any of these &mdash; access becomes the combination of all of them.</div>
+      </div>
+      <div class="field">
+        <label>Status</label>
+        <select id="editUserStatus">
+          <option value="enabled">Enabled</option>
+          <option value="disabled">Disabled</option>
+        </select>
+        <div class="auth-hint hidden" id="editUserSelfNote" style="margin-top:6px;">You can't disable your own account.</div>
+      </div>
+      <div class="field">
+        <label>Signature <span style="font-weight:400; color:var(--text-muted);">(shown on the signature sheet of files this person approves)</span></label>
+        <div class="sig-box">
+          <div class="sig-preview" id="editUserSigPreview"></div>
+          <div class="sig-controls">
+            <label class="btn btn-ghost btn-sm" style="cursor:pointer; margin:0;">Choose photo&hellip;<input type="file" id="editUserSigFile" accept="image/png,image/jpeg,image/webp" class="hidden" onchange="onSignatureFileChosen()"></label>
+            <label class="check-row" style="margin:0; font-size:12px;"><input type="checkbox" id="editUserSigCleanBg" checked onchange="onSignatureFileChosen()"> Remove white background</label>
+            <div style="display:flex; gap:6px;">
+              <button type="button" class="btn btn-orange btn-sm hidden" id="editUserSigSaveBtn" onclick="saveUserSignature()">Save signature</button>
+              <button type="button" class="btn btn-ghost btn-sm hidden" id="editUserSigRemoveBtn" onclick="removeUserSignature()" style="color:var(--red);">Remove</button>
+            </div>
+            <div class="auth-hint" style="margin:0;" id="editUserSigNote"></div>
+          </div>
+        </div>
+        <div class="auth-hint">Tip: sign in dark ink on plain white paper and take a straight, well-lit photo &mdash; the background is removed automatically.</div>
+      </div>
+      <button class="btn btn-ghost btn-sm" onclick="sendUserPasswordReset()" style="margin-top:4px;">Send Password Reset Email</button>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal('editUserModalOverlay')">Cancel</button>
+      <button class="btn btn-teal" id="editUserConfirmBtn" onclick="submitEditUser()">Save Changes</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- CREATE PROJECT/DEPARTMENT/CATEGORY MODAL (admin only) ---------------- -->
+<!-- ---------------- CATEGORY → DEPARTMENTS MODAL ---------------- -->
+<div class="modal-overlay" id="catDeptModalOverlay">
+  <div class="modal">
+    <div class="modal-head"><h3>Departments for this Category</h3><button class="modal-close" onclick="closeModal('catDeptModalOverlay')">&times;</button></div>
+    <div class="modal-body">
+      <div class="auth-hint" style="margin:0 0 12px;" id="cdInfo"></div>
+      <div style="display:flex; gap:12px; margin-bottom:8px; font-size:12.5px;">
+        <a onclick="document.querySelectorAll('.cd-cb').forEach(c=>c.checked=true)">Tick all</a>
+        <a onclick="document.querySelectorAll('.cd-cb').forEach(c=>c.checked=false)">Clear</a>
+      </div>
+      <div id="cdList" style="max-height:320px; overflow:auto; border:1px solid var(--border); border-radius:8px; padding:6px 10px;"></div>
+      <div class="fm-muted" style="font-size:12.5px; margin-top:10px;">Leave everything unticked to show this category for <b>all</b> departments.</div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal('catDeptModalOverlay')">Cancel</button>
+      <button class="btn btn-teal" id="cdSaveBtn" onclick="saveCategoryDepartments()">Save</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="createMasterModalOverlay">
+  <div class="modal">
+    <div class="modal-head"><h3 id="createMasterModalTitle">Create Entry</h3><button class="modal-close" onclick="closeModal('createMasterModalOverlay')">&times;</button></div>
+    <div class="modal-body">
+      <div class="field"><label id="createMasterModalLabel">Name</label><input type="text" id="createMasterModalInput" onkeydown="if(event.key==='Enter'){event.preventDefault(); submitCreateMasterModal();}"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal('createMasterModalOverlay')">Cancel</button>
+      <button class="btn btn-teal" id="createMasterModalConfirmBtn" onclick="submitCreateMasterModal()">Create</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- CREATE ROLE MODAL (admin only) ---------------- -->
+<div class="modal-overlay" id="createRoleModalOverlay">
+  <div class="modal">
+    <div class="modal-head"><h3>Create Role</h3><button class="modal-close" onclick="closeModal('createRoleModalOverlay')">&times;</button></div>
+    <div class="modal-body">
+      <div class="field"><label>Role name</label><input type="text" id="createRoleNameInput" placeholder="e.g. Legal Reviewer" onkeydown="if(event.key==='Enter'){event.preventDefault(); submitCreateRole();}"></div>
+      <div class="field"><label>Department <span style="font-weight:400; color:var(--text-muted);">(optional)</span></label>
+        <select id="createRoleDeptSelect"><option value="">Select department&hellip; (or leave blank)</option></select>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal('createRoleModalOverlay')">Cancel</button>
+      <button class="btn btn-teal" id="createRoleConfirmBtn" onclick="submitCreateRole()">Create Role</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- CREATE / RENAME FOLDER MODAL ---------------- -->
+<div class="modal-overlay" id="createFolderModalOverlay">
+  <div class="modal">
+    <div class="modal-head"><h3 id="cfTitle">New Folder</h3><button class="modal-close" onclick="closeModal('createFolderModalOverlay')">&times;</button></div>
+    <div class="modal-body">
+      <div class="auth-hint" style="margin:0 0 12px;" id="cfParent"></div>
+      <div class="field"><label>Folder name</label><input type="text" id="cfName" maxlength="80" onkeydown="if(event.key==='Enter'){event.preventDefault(); submitCreateFolder();}"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal('createFolderModalOverlay')">Cancel</button>
+      <button class="btn btn-orange" id="cfConfirmBtn" onclick="submitCreateFolder()">Create</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- BULK UPLOAD MODAL (users + masters) ---------------- -->
+<div class="modal-overlay" id="bulkModalOverlay">
+  <div class="modal" style="max-width:880px;">
+    <div class="modal-head"><h3 id="bkTitle">Bulk Upload</h3><button class="modal-close" onclick="closeBulkUpload()">&times;</button></div>
+    <div class="modal-body">
+      <div class="auth-hint" style="margin:0 0 12px;" id="bkHelp"></div>
+      <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
+        <button type="button" class="btn btn-ghost btn-sm" onclick="downloadBulkTemplate()">&#11015; Download template (Excel)</button>
+        <button type="button" class="btn btn-outline-orange btn-sm" onclick="document.getElementById('bkFile').click()">Choose Excel / CSV file&hellip;</button>
+        <input type="file" id="bkFile" accept=".xlsx,.xls,.csv" hidden onchange="onBulkFileChosen(this)">
+        <span class="fm-muted" style="font-size:12.5px;" id="bkFileName"></span>
+      </div>
+      <div id="bkSummary" style="font-size:13.5px; margin-bottom:8px;"></div>
+      <div id="bkTableWrap" class="hidden" style="max-height:340px; overflow:auto; border:1px solid var(--border); border-radius:8px;">
+        <table class="multi-up-table"><thead id="bkHead"></thead><tbody id="bkBody"></tbody></table>
+      </div>
+      <div class="progress-wrap" id="bkProgWrap"><div class="progress-bar" id="bkProgBar"></div></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeBulkUpload()">Close</button>
+      <button class="btn btn-teal" id="bkImportBtn" disabled onclick="runBulkImport()">Import</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- MOVE ROOT FOLDER INTO PROJECT MODAL ---------------- -->
+<div class="modal-overlay" id="moveRootModalOverlay">
+  <div class="modal">
+    <div class="modal-head"><h3>Move into a Project</h3><button class="modal-close" onclick="closeModal('moveRootModalOverlay')">&times;</button></div>
+    <div class="modal-body">
+      <div class="auth-hint" style="margin:0 0 12px;" id="mrInfo"></div>
+      <div class="field"><label>Project folder</label><select id="mrTarget"></select></div>
+      <div class="fm-muted" style="font-size:12.5px;">The folder keeps its name, subfolders, files, permissions and reviewers/approvers. It just sits inside the project folder from now on. Links to its documents keep working.</div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal('moveRootModalOverlay')">Cancel</button>
+      <button class="btn btn-orange" id="mrConfirmBtn" onclick="submitMoveRoot()">Move</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- FOLDER PROPERTIES MODAL ---------------- -->
+<div class="modal-overlay" id="folderPropsModalOverlay">
+  <div class="modal wide">
+    <div class="modal-head"><h3>Folder Properties</h3><button class="modal-close" onclick="closeModal('folderPropsModalOverlay')">&times;</button></div>
+    <div class="modal-body">
+      <div class="perm-head"><span id="fpPath"></span></div>
+      <div class="detail-meta-grid">
+        <div><span>Folder Number</span><b id="fpFolderNo"></b></div>
+        <div><span>Created</span><span id="fpCreated" style="display:inline; text-transform:none; letter-spacing:0; font-size:13px; color:var(--text);"></span></div>
+      </div>
+      <div class="field"><label>Folder name</label><input type="text" id="fpName" maxlength="80"><div class="auth-hint" style="margin-top:5px;" id="fpNameNote"></div></div>
+      <div class="field"><label>Description</label><textarea id="fpDescription" rows="2" placeholder="What belongs in this folder&hellip;"></textarea></div>
+      <div class="form-section-title" style="margin-top:16px;">Reviewers <span class="fm-muted" style="text-transform:none; letter-spacing:0;">&mdash; review first; all must approve</span></div>
+      <div class="dual-listbox" style="margin-bottom:16px;">
+        <div class="dual-listbox-col"><label>List of Users</label><select id="fpRevAvail" multiple></select></div>
+        <div class="dual-listbox-buttons">
+          <button type="button" class="orange" onclick="moveDualListbox('fpRevAvail','fpRevSel')">&gt;</button>
+          <button type="button" class="orange" onclick="moveDualListbox('fpRevSel','fpRevAvail')">&lt;</button>
+        </div>
+        <div class="dual-listbox-col"><label>Selected Reviewers</label><select id="fpRevSel" multiple></select></div>
+      </div>
+      <div class="form-section-title">Approvers <span class="fm-muted" style="text-transform:none; letter-spacing:0;">&mdash; approve after review; all must approve, then the file is published</span></div>
+      <div class="dual-listbox">
+        <div class="dual-listbox-col"><label>List of Users</label><select id="fpAppAvail" multiple></select></div>
+        <div class="dual-listbox-buttons">
+          <button type="button" class="orange" onclick="moveDualListbox('fpAppAvail','fpAppSel')">&gt;</button>
+          <button type="button" class="orange" onclick="moveDualListbox('fpAppSel','fpAppAvail')">&lt;</button>
+        </div>
+        <div class="dual-listbox-col"><label>Selected Approvers</label><select id="fpAppSel" multiple></select></div>
+      </div>
+      <div class="auth-hint" id="fpInheritNote"></div>
+      <div class="auth-hint">Subfolders without their own reviewers/approvers inherit these. Files already in review keep the approvers they started with.</div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal('folderPropsModalOverlay')">Close</button>
+      <button class="btn btn-orange" onclick="submitFolderProps()">Submit</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- FOLDER PERMISSIONS MODAL ---------------- -->
+<div class="modal-overlay" id="folderPermModalOverlay">
+  <div class="modal wide">
+    <div class="modal-head"><h3>User Permissions</h3><button class="modal-close" onclick="closeModal('folderPermModalOverlay')">&times;</button></div>
+    <div class="modal-body">
+      <div class="perm-head"><svg class="fm-ficon" viewBox="0 0 24 18" aria-hidden="true"><path d="M1 3a2 2 0 0 1 2-2h6l2 2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2z" fill="#4A7CC2"/></svg><span id="fpmPath"></span></div>
+      <div class="field" style="max-width:300px;"><label>Entity</label>
+        <select id="fpmEntity" onchange="onPermEntityChange()">
+          <option value="user">User</option>
+          <option value="role">Role</option>
+          <option value="department">Department</option>
+        </select>
+      </div>
+      <div class="dual-listbox">
+        <div class="dual-listbox-col"><label>List of Entities</label><select id="fpmAvail" multiple style="min-height:190px;"></select></div>
+        <div class="dual-listbox-buttons">
+          <button type="button" class="orange" onclick="movePermEntities('add')">&gt;</button>
+          <button type="button" class="orange" onclick="movePermEntities('remove')">&lt;</button>
+        </div>
+        <div class="dual-listbox-col"><label>Selected Entities</label><select id="fpmSel" multiple style="min-height:190px;"></select></div>
+      </div>
+      <div class="auth-hint" id="fpmSummary"></div>
+      <label class="check-row" style="margin-top:12px;"><input type="checkbox" id="fpmApplySub"> Permission applicable to subfolder(s)</label>
+    </div>
+    <div class="modal-foot" style="justify-content:center;">
+      <button class="btn btn-orange" onclick="submitFolderPerm()">Submit</button>
+      <button class="btn btn-ghost" onclick="closeModal('folderPermModalOverlay')">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- ADVANCED SEARCH MODAL ---------------- -->
+<div class="modal-overlay" id="advSearchModalOverlay">
+  <div class="modal wide">
+    <div class="modal-head"><h3>Advanced Search</h3><button class="modal-close" onclick="closeModal('advSearchModalOverlay')">&times;</button></div>
+    <div class="modal-body">
+      <div class="upload-grid" style="max-width:none;">
+        <div class="field full"><label>Keyword</label><input type="text" id="asKeyword" placeholder="Drawing no., title, file name&hellip;" onkeydown="if(event.key==='Enter'){event.preventDefault(); submitAdvancedSearch();}"></div>
+        <div class="field"><label>Folder</label><select id="asFolder"></select></div>
+        <div class="field" style="display:flex; align-items:flex-end;"><label class="check-row" style="margin:0 0 10px;"><input type="checkbox" id="asIncludeSub" checked> Include subfolders</label></div>
+        <div class="field"><label>Project</label><select id="asProject"></select></div>
+        <div class="field"><label>Department</label><select id="asDepartment"></select></div>
+        <div class="field"><label>Document Category</label><select id="asCategory"></select></div>
+        <div class="field"><label>Status</label><select id="asStatus"></select></div>
+        <div class="field"><label>Uploaded By</label><select id="asUploadedBy"></select></div>
+        <div class="field"></div>
+        <div class="field"><label>Uploaded From</label><input type="date" id="asFrom"></div>
+        <div class="field"><label>Uploaded To</label><input type="date" id="asTo"></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal('advSearchModalOverlay')">Cancel</button>
+      <button class="btn btn-orange" onclick="submitAdvancedSearch()">Search</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- UPLOAD MODAL (opened from a folder's Upload button) ---------------- -->
+<div class="modal-overlay" id="uploadModalOverlay">
+  <div class="modal wide">
+    <div class="modal-head"><h3>Upload</h3><button class="modal-close" onclick="closeUploadModal()">&times;</button></div>
+    <div class="modal-body">
+      <div class="perm-head"><svg class="fm-ficon" viewBox="0 0 24 18" aria-hidden="true"><path d="M1 3a2 2 0 0 1 2-2h6l2 2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2z" fill="#4A7CC2"/></svg><span id="uploadFolderPath"></span></div>
+      <div class="auth-hint" style="margin:-6px 0 14px;" id="uploadSub">If this folder has reviewers/approvers (folder Properties) they review the file; otherwise the Document Category workflow applies.</div>
+        <form id="uploadForm" onsubmit="return handleUpload(event)">
+        <div class="upload-grid">
+          <div class="field full">
+            <label>File(s)</label>
+            <label class="dropzone" id="dropzone" for="fileInput">
+              <div id="dzText"><strong>Click to choose one or more files</strong> or drag and drop &mdash; PDF, DWG, image, or Office file</div>
+              <div id="filePillWrap"></div>
+            </label>
+            <input type="file" id="fileInput" class="hidden" multiple>
+          </div>
+          <select id="fFolder" class="hidden" onchange="onUploadFolderChange()"><option value="">Select folder&hellip;</option></select>
+          <div class="field"><label>Project</label>
+            <select id="fProject" required onchange="onUploadProjectChange()">
+              <option value="">Select project&hellip;</option>
+            </select>
+          </div>
+          <div class="field"><label>Department</label>
+            <select id="fDepartment" required>
+              <option value="">Select department&hellip;</option>
+            </select>
+          </div>
+          <div class="field"><label>Document Category</label>
+            <select id="fCategory" required onchange="updateUploadWorkflowHint()">
+              <option value="">Select document category&hellip;</option>
+            </select>
+            <div class="auth-hint" id="uploadWorkflowHint" style="margin-top:6px;"></div>
+          </div>
+          <div class="field single-only"><label>Drawing / Document No.</label><input type="text" id="fDrawingNo" placeholder="e.g., STR-FDN-003" required></div>
+          <div class="field"><label>Revision</label><input type="text" id="fRevision" placeholder="e.g., Rev-A" required></div>
+          <div class="field full single-only"><label>Title</label><input type="text" id="fTitle" placeholder="e.g., Foundation Plan &ndash; Tower B" required></div>
+          <div class="field full hidden" id="multiFilesWrap">
+            <label>Files to upload <span class="fm-muted" style="font-weight:400;">&mdash; each becomes its own document with its own approval. Drawing No. and Title come from the file name; edit them if needed.</span></label>
+            <div style="max-height:260px; overflow:auto; border:1px solid var(--border); border-radius:8px;">
+              <table class="multi-up-table"><thead><tr><th style="width:34px;">#</th><th>File</th><th style="width:170px;">Drawing / Doc No.</th><th>Title</th><th style="width:90px;">Status</th><th style="width:30px;"></th></tr></thead><tbody id="multiFilesBody"></tbody></table>
+            </div>
+          </div>
+          <div class="progress-wrap" id="progressWrap"><div class="progress-bar" id="progressBar"></div></div>
+          <div class="full" style="display:flex; gap:10px; margin-top:4px;">
+            <button class="btn btn-orange" type="submit" id="uploadBtn">Upload &amp; Submit for Review</button>
+            <button class="btn btn-ghost" type="button" onclick="closeUploadModal()">Cancel</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script>
+/* ============================================================
+   FIREBASE CONFIG
+   Replace with your own project's config from the Firebase console
+   (Project Settings → General → Your apps → SDK setup and configuration).
+============================================================ */
+const firebaseConfig = {
+  apiKey: "AIzaSyCUFE4sDy6SwWZrqgRabvQCwhGacuLTuLY",
+  authDomain: "mp-dms-7b4d0.firebaseapp.com",
+  projectId: "mp-dms-7b4d0",
+  storageBucket: "mp-dms-7b4d0.firebasestorage.app",
+  messagingSenderId: "322903766127",
+  appId: "1:322903766127:web:7c8b4c50fbbdb24638099a",
+  measurementId: "G-GF7L33PPNW"
+};
+firebase.initializeApp(firebaseConfig);
+const auth = firebase.auth();
+const db = firebase.firestore();
+const storage = firebase.storage();
+
+/* ============================================================
+   WORKFLOW TEMPLATE
+   Workflows are now per-Document-Category: each Workflow Config (Admin →
+   Workflow Configuration) has its own name, an assigned Document Category
+   (or blank for "Default — applies to any category without its own
+   workflow"), and its own set of Stage/Role/From-To Status mappings.
+   resolveWorkflowForCategory() (in app-workflow.js) looks up the right one
+   at upload time. STATUS_LABELS is still live global config, loaded from
+   Firestore by listenStatusLabels() in app-workflow.js.
+============================================================ */
+const DEFAULT_ROLE_LABELS = {
+  project_engineer:'Project Engineer', architect:'Architect', site_engineer:'Site Engineer',
+  planning_engineer:'Planning Engineer', qa_manager:'QA Manager',
+  project_manager:'Project Manager', management:'Management', admin:'Admin'
+};
+// The non-admin subset, used to seed the roleMasters collection (Manage
+// Roles) — "admin" is intentionally excluded, since it's a hardcoded,
+// built-in role the security rules key off directly, not a Firestore doc.
+const DEFAULT_ROLES = {
+  project_engineer:'Project Engineer', architect:'Architect', site_engineer:'Site Engineer',
+  planning_engineer:'Planning Engineer', qa_manager:'QA Manager',
+  project_manager:'Project Manager', management:'Management'
+};
+// Seed steps for the "Load starter workflow" button — used to create a
+// Default workflow config (category blank) plus these steps under it.
+const DEFAULT_WORKFLOW_STEPS = [
+  { label:'Planning Review',     role:'planning_engineer', fromStatus:'pending_review',   toStatus:'pending_approval' },
+  { label:'QA Review',           role:'qa_manager',         fromStatus:'pending_review',   toStatus:'pending_approval' },
+  { label:'Management Approval', role:'management',         fromStatus:'pending_approval', toStatus:'approved' }
+];
+const DEFAULT_STATUS_LABELS = {
+  pending_review:'Pending Review', pending_approval:'Pending Approval',
+  approved:'Approved', published:'Published', rejected:'Rejected', superseded:'Replaced by newer version'
+};
+let ROLE_LABELS = { ...DEFAULT_ROLE_LABELS };
+
+// Pages an Admin can restrict per-role under Page Access. Admin-only
+// sections (Manage Users, Master Data, Configuration) aren't part of this —
+// those are already gated by the existing admin-role check.
+// group 'page' = sidebar pages; group 'action' = things a user may do inside folders they can open.
+// userOnly items are granted per user only (off unless ticked in User Access), because the
+// Firestore rules check them against userPageAccess.
+const PAGE_ACCESS_ITEMS = [
+  { key: 'filesView', label: 'Files', group: 'page' },
+  { key: 'fmReportsView', label: 'Reports', group: 'page' },
+  { key: 'alertsView', label: 'Alerts', group: 'page' },
+  { key: 'importDocsView', label: 'Import Old Documents', hint: 'publishes old files straight away, without review/approval (off unless ticked)', group: 'page', userOnly: true },
+  { key: 'uploadView', label: 'Upload documents', hint: 'the + Upload button in folders they can open', group: 'action' },
+  { key: 'createFolder', label: 'Create subfolders', hint: 'New Subfolder inside folders they can open (never at the top level)', group: 'action', userOnly: true }
+];
+let STATUS_LABELS = { ...DEFAULT_STATUS_LABELS };
+
+function freshSteps(resolvedSteps){
+  return resolvedSteps.map(s => ({...s, decision:'pending', decidedBy:null, decidedByName:null, decidedAt:null, remarks:null}));
 }
 
 /* ============================================================
-   MOVE FILE LOCATION (admin)
+   STATE
 ============================================================ */
-function loadMoveCandidates(){
-  const src = document.getElementById('mfSource').value;
-  const from = document.getElementById('mfFrom').value;
-  const to = document.getElementById('mfTo').value;
-  const totalEl = document.getElementById('mfTotal');
-  if(!src || !from || !to){ fmMoveCandidates = []; totalEl.textContent = '0'; return Promise.resolve([]); }
-  totalEl.textContent = '…';
-  const q = src === UNFILED
-    ? fetchAllDocuments().then(ds => ds.filter(d => !d.folderId))
-    : db.collection('documents').where('folderId', '==', src).get().then(s => s.docs.map(d => ({ id: d.id, ...d.data() })));
-  return q.then(ds => {
-    const fromMs = new Date(from + 'T00:00:00').getTime(), toMs = new Date(to + 'T23:59:59').getTime();
-    fmMoveCandidates = ds.filter(d => { const ms = tsMs(d.createdAt); return ms >= fromMs && ms <= toMs; });
-    totalEl.textContent = String(fmMoveCandidates.length);
-    return fmMoveCandidates;
-  }).catch(err => { totalEl.textContent = '0'; toast('Could not count files: ' + err.message, 'err'); return []; });
-}
-function runMoveFiles(){
-  const src = document.getElementById('mfSource').value;
-  const dest = document.getElementById('mfDest').value;
-  const from = document.getElementById('mfFrom').value, to = document.getElementById('mfTo').value;
-  if(!from || !to || !src){ toast('From Date, To Date and Files Source Path are required.', 'err'); return; }
-  if(from > to){ toast('From Date must be on or before To Date.', 'err'); return; }
-  if(!dest){ toast('Please choose a destination folder.', 'err'); return; }
-  if(dest === src){ toast('Source and destination are the same folder.', 'err'); return; }
-  const btn = document.getElementById('mfGoBtn');
-  loadMoveCandidates().then(list => {
-    if(!list.length){ toast('No files were uploaded to that folder in this date range.', 'err'); return; }
-    const srcPath = src === UNFILED ? '(Unfiled)' : folderPath(src), destPath = folderPath(dest);
-    if(!confirm(`Move ${list.length} file(s)\nfrom: ${srcPath}\nto:   ${destPath}\n\nFiles already in review/approval keep their current approvers.`)) return;
-    btn.disabled = true; btn.textContent = 'Moving…';
-    const ts = firebase.firestore.FieldValue.serverTimestamp();
-    const destProject = projectNameForFolder(dest); // files moved into a project folder take that project
-    const chunks = [];
-    for(let i = 0; i < list.length; i += 200) chunks.push(list.slice(i, i + 200));
-    return chunks.reduce((p, chunk) => p.then(() => {
-      const batch = db.batch();
-      chunk.forEach(d => {
-        const ref = db.collection('documents').doc(d.id);
-        const newProject = destProject || d.project || '';
-        batch.update(ref, { folderId: dest, project: newProject, updatedAt: ts });
-        if(d.currentVersionId){
-          batch.update(ref.collection('versions').doc(d.currentVersionId), { docFolderId: dest, docProject: newProject });
-          batch.set(ref.collection('versions').doc(d.currentVersionId).collection('history').doc(), {
-            action: 'moved', actor: currentUser.uid, actorName: currentUser.name, timestamp: ts,
-            remarks: `Moved from ${srcPath} to ${destPath}` + (newProject !== (d.project || '') ? ` · Project: ${d.project || '—'} → ${newProject}` : ''), fromStatus: d.status, toStatus: d.status, allocatedTo: ''
-          });
-        }
-      });
-      return batch.commit();
-    }), Promise.resolve()).then(() => {
-      toast(`Moved ${list.length} file(s) to ${destPath}.`, 'ok');
-      document.getElementById('mfTotal').textContent = '0';
-      fmMoveCandidates = [];
-    });
-  }).catch(err => toast('Move failed: ' + err.message, 'err'))
-    .finally(() => { btn.disabled = false; btn.textContent = 'Go'; });
-}
+// NOTE: allDocsSnapshot, pendingDecision, and resubFile are declared in
+// app-workflow.js (they belong to logic that lives there). Declaring them
+// here too would throw a duplicate-declaration SyntaxError, since this
+// inline block and app-workflow.js share one global scope.
+let currentUser = null;      // {uid, name, email, role (primary — 'admin' or a role id), roles (additional role ids, non-admin), department}
+let selectedFile = null;
+let activeDocId = null;      // doc currently open in detail modal
 
 /* ============================================================
-   TRANSFER RIGHTS (admin)
+   AUTH
 ============================================================ */
-function populateTransferUserSelects(){
-  ['trFrom', 'trTo'].forEach(id => {
-    const sel = document.getElementById(id); if(!sel) return;
-    const prev = sel.value;
-    sel.innerHTML = '<option value="">Select employee&hellip;</option>' + usersData.map(u => `<option value="${u.id}">${escapeHtml(u.name)}${u.email ? ' — ' + escapeHtml(u.email) : ''}</option>`).join('');
-    if(usersData.some(u => u.id === prev)) sel.value = prev;
-  });
-}
-function pendingTasksFor(uid){
-  return [...queueMap.values()].filter(v => (v.steps || []).some(s => s.uid === uid && s.decision === 'pending'));
-}
-function loadTransferRights(){
-  const from = document.getElementById('trFrom').value;
-  if(!from){ toast('Please choose an employee.', 'err'); return; }
-  fmTransferFrom = from;
-  const rows = folderOptions(false).map(o => foldersById.get(o.id)).map(f => {
-    const rights = [];
-    if(((f.permissions || {}).users || []).includes(from)) rights.push('Permission');
-    if((f.reviewers || []).includes(from)) rights.push('Reviewer');
-    if((f.approvers || []).includes(from)) rights.push('Approver');
-    if((f.subscribers || []).includes(from)) rights.push('Subscriber');
-    return { f, rights };
-  }).filter(r => r.rights.length);
-  const tasks = pendingTasksFor(from);
-  const body = document.getElementById('trTableBody');
-  body.innerHTML = rows.length
-    ? rows.map(r => `<tr>
-        <td style="width:40px;"><input type="checkbox" class="tr-cb" value="${r.f.id}" checked style="width:auto;"></td>
-        <td>${escapeHtml(folderPath(r.f.id))}</td>
-        <td>${r.rights.map(x => `<span class="fm-tag open" style="margin-right:4px;">${x}</span>`).join('')}</td>
-      </tr>`).join('')
-    : `<tr><td colspan="3" style="text-align:center; color:var(--text-muted); padding:18px;">No records found &mdash; ${escapeHtml(userName(from))} isn't named personally on any folder (as a Permissions user, Reviewer, Approver or Subscriber).<br>Rights given through a <b>Role</b> or <b>Department</b> don't need transferring: give the new person that role or department in Manage Users.</td></tr>`;
-  document.getElementById('trAllCb').checked = true;
-  document.getElementById('trTasksNote').innerHTML = tasks.length
-    ? `<label style="display:flex; align-items:center; gap:8px;"><input type="checkbox" id="trTasks" checked style="width:auto;"> Also hand over <b>${tasks.length}</b> pending review/approval task(s) assigned to ${escapeHtml(userName(from))}</label>`
-    : `<span class="fm-muted">${escapeHtml(userName(from))} has no pending folder-workflow tasks.</span>`;
-  document.getElementById('trResult').classList.remove('hidden');
-}
-function toggleAllTransfer(cb){ document.querySelectorAll('.tr-cb').forEach(x => { x.checked = cb.checked; }); }
-function submitTransferRights(){
-  const from = fmTransferFrom;
-  const to = document.getElementById('trTo').value;
-  if(!from){ toast('Choose an employee and click Go first.', 'err'); return; }
-  if(!to){ toast('Please choose who to transfer the rights to.', 'err'); return; }
-  if(to === from){ toast("Can't transfer rights to the same employee.", 'err'); return; }
-  const folderIds = [...document.querySelectorAll('.tr-cb:checked')].map(cb => cb.value);
-  const tasksCb = document.getElementById('trTasks');
-  const tasks = tasksCb && tasksCb.checked ? pendingTasksFor(from) : [];
-  if(!folderIds.length && !tasks.length){ toast('Nothing selected to transfer.', 'err'); return; }
-  if(!confirm(`Transfer ${folderIds.length} folder right(s)${tasks.length ? ` and ${tasks.length} pending task(s)` : ''}\nfrom ${userName(from)} to ${userName(to)}?`)) return;
-  const swap = arr => [...new Set((arr || []).map(u => u === from ? to : u))];
-  const ts = firebase.firestore.FieldValue.serverTimestamp();
-  const batch = db.batch();
-  folderIds.forEach(id => {
-    const f = foldersById.get(id); if(!f) return;
-    batch.update(db.collection('folders').doc(id), {
-      'permissions.users': swap((f.permissions || {}).users), reviewers: swap(f.reviewers), approvers: swap(f.approvers),
-      subscribers: swap(f.subscribers), updatedAt: ts
-    });
-  });
-  tasks.forEach(v => {
-    const steps = v.steps.map(s => (s.uid === from && s.decision === 'pending')
-      ? { ...s, uid: to, key: s.key.replace(from, to), label: String(s.label).replace(userName(from), userName(to)) } : s);
-    const vRef = db.collection('documents').doc(v.docId).collection('versions').doc(v.id);
-    batch.update(vRef, { steps });
-    batch.set(vRef.collection('history').doc(), {
-      action: 'reassigned', actor: currentUser.uid, actorName: currentUser.name, timestamp: ts,
-      remarks: `Pending task reassigned from ${userName(from)} to ${userName(to)} (Transfer Rights)`, fromStatus: v.status, toStatus: v.status, allocatedTo: userName(to)
-    });
-  });
-  batch.commit().then(() => {
-    notifyUser(to, `${userName(from)}'s rights on ${folderIds.length} folder(s)${tasks.length ? ` and ${tasks.length} pending task(s)` : ''} were transferred to you.`, null);
-    toast('Rights transferred.', 'ok');
-    document.getElementById('trResult').classList.add('hidden');
-    fmTransferFrom = null;
-  }).catch(err => toast('Transfer failed: ' + err.message, 'err'));
+function showAuthError(msg){ const e=document.getElementById('authError'); e.textContent=msg; e.style.display='block'; }
+function hideAuthError(){ document.getElementById('authError').style.display='none'; }
+
+function handleLogin(ev){
+  ev.preventDefault();
+  hideAuthError();
+  document.getElementById('authInfo').style.display = 'none';
+  const email = document.getElementById('loginEmail').value.trim();
+  const pw = document.getElementById('loginPassword').value;
+  const btn = document.getElementById('loginBtn');
+  btn.disabled = true; btn.textContent = 'Signing in…';
+  auth.signInWithEmailAndPassword(email, pw)
+    .catch(err => { showAuthError(friendlyAuthError(err)); })
+    .finally(() => { btn.disabled=false; btn.textContent='Sign In'; });
+  return false;
 }
 
-/* ============================================================
-   SIGNATURES
-   1. Manage Users -> Edit User: upload each person's signature photo.
-      It is cleaned up in the browser (white background removed, trimmed,
-      resized) and saved as a PNG at signatures/<uid>/..., with the link
-      on users/<uid>.signatureURL.
-   2. When a file is published, a SIGNATURE SHEET is added as the FIRST
-      page: document details + every person who submitted / reviewed /
-      approved it, with name, role, step, date and signature image.
-        - PDF            -> sheet inserted as the first page(s)
-        - JPG / PNG      -> new PDF: the sheet, then the image
-        - anything else  -> no sheet (can't be edited in the browser)
-      The signed copy is saved next to the original (signed_<name>.pdf)
-      and becomes the file people open; the original is kept.
-   Needs the Storage bucket's CORS setting so the browser may read files
-   (one-time setup, see README).
-============================================================ */
-const PDF_LIB_URL = 'https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js';
-let pdfLibPromise = null;
-function loadPdfLib(){
-  if(window.PDFLib) return Promise.resolve(window.PDFLib);
-  if(!pdfLibPromise){
-    pdfLibPromise = new Promise((resolve, reject) => {
-      const s = document.createElement('script');
-      s.src = PDF_LIB_URL;
-      s.onload = () => window.PDFLib ? resolve(window.PDFLib) : reject(new Error('PDF library did not load.'));
-      s.onerror = () => { pdfLibPromise = null; reject(new Error('Could not load the PDF library (check the internet connection).')); };
-      document.head.appendChild(s);
-    });
-  }
-  return pdfLibPromise;
+function togglePasswordView(){
+  const inp = document.getElementById('loginPassword'), btn = document.getElementById('pwToggle');
+  const show = inp.type === 'password';
+  inp.type = show ? 'text' : 'password';
+  btn.textContent = show ? 'Hide' : 'Show';
+  btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
 }
+function showAuthInfo(msg){ const el = document.getElementById('authInfo'); el.textContent = msg; el.style.display = 'block'; }
+function sendLoginPasswordReset(){
+  hideAuthError();
+  document.getElementById('authInfo').style.display = 'none';
+  const email = document.getElementById('loginEmail').value.trim();
+  if(!email){ showAuthError('Type your email address above first, then click "Forgot password?".'); document.getElementById('loginEmail').focus(); return; }
+  auth.sendPasswordResetEmail(email)
+    .then(() => showAuthInfo(`If ${email} has an account, a password-reset link has been sent to it. Check your inbox (and spam).`))
+    .catch(err => err.code === 'auth/user-not-found'
+      ? showAuthInfo(`If ${email} has an account, a password-reset link has been sent to it. Check your inbox (and spam).`)
+      : showAuthError(friendlyAuthError(err)));
+}
+(function(){ const y = document.getElementById('loginYear'); if(y) y.textContent = new Date().getFullYear(); })();
 
-/* ---------- signature upload (Edit User) ---------- */
-let sigPendingBlob = null;
-function renderEditUserSignature(u){
-  sigPendingBlob = null;
-  const prev = document.getElementById('editUserSigPreview');
-  const note = document.getElementById('editUserSigNote');
-  document.getElementById('editUserSigFile').value = '';
-  if(u && u.signatureURL){
-    prev.innerHTML = `<img src="${escapeHtml(u.signatureURL)}" alt="Signature">`;
-    note.textContent = u.signatureUpdatedAt ? 'Uploaded ' + fmtDay(u.signatureUpdatedAt) : '';
-    document.getElementById('editUserSigRemoveBtn').classList.remove('hidden');
-  } else {
-    prev.innerHTML = '<span class="fm-muted">No signature uploaded</span>';
-    note.textContent = '';
-    document.getElementById('editUserSigRemoveBtn').classList.add('hidden');
-  }
-  document.getElementById('editUserSigSaveBtn').classList.add('hidden');
-}
-// Turn a photo/scan of a signature into a clean transparent PNG.
-// Works on grey or shadowed photos: the paper's brightness is measured in
-// small areas across the photo, so each pixel is compared with the paper
-// around it rather than with pure white.
-function processSignatureImage(file, removeBg){
-  return new Promise((resolve, reject) => {
-    if(!/^image\/(png|jpe?g|webp)$/i.test(file.type)){ reject(new Error('Please choose a PNG or JPG image.')); return; }
-    if(file.size > 15 * 1024 * 1024){ reject(new Error('Image is too large (max 15 MB).')); return; }
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      const scale = Math.min(1, 1200 / img.width, 600 / img.height);
-      const w = Math.max(1, Math.round(img.width * scale)), h = Math.max(1, Math.round(img.height * scale));
-      const c = document.createElement('canvas'); c.width = w; c.height = h;
-      const ctx = c.getContext('2d');
-      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);   // transparent PNGs: treat empty as paper
-      ctx.drawImage(img, 0, 0, w, h);
-      const data = ctx.getImageData(0, 0, w, h);
-      const px = data.data;
-      URL.revokeObjectURL(url);
-      const L = new Float32Array(w * h);
-      for(let i = 0, j = 0; j < L.length; i += 4, j++) L[j] = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
-
-      if(removeBg){
-        // 1. paper brightness per block = a bright percentile of the block
-        const B = Math.max(12, Math.round(Math.min(w, h) / 10));
-        const bw = Math.ceil(w / B), bh = Math.ceil(h / B);
-        const blk = new Float32Array(bw * bh);
-        for(let by = 0; by < bh; by++) for(let bx = 0; bx < bw; bx++){
-          const vals = [];
-          for(let y = by * B; y < Math.min(h, (by + 1) * B); y += 2) for(let x = bx * B; x < Math.min(w, (bx + 1) * B); x += 2) vals.push(L[y * w + x]);
-          vals.sort((a, b) => a - b);
-          blk[by * bw + bx] = vals[Math.floor(vals.length * 0.9)] || 255;
-        }
-        // 2. take the brightest neighbouring block, so thick strokes don't count as paper
-        const bg = new Float32Array(bw * bh);
-        for(let by = 0; by < bh; by++) for(let bx = 0; bx < bw; bx++){
-          let m = 0;
-          for(let dy = -1; dy <= 1; dy++) for(let dx = -1; dx <= 1; dx++){
-            const yy = by + dy, xx = bx + dx;
-            if(yy >= 0 && yy < bh && xx >= 0 && xx < bw) m = Math.max(m, blk[yy * bw + xx]);
-          }
-          bg[by * bw + bx] = Math.max(m, 40);
-        }
-        // 3. compare every pixel with the (smoothly interpolated) paper around it
-        const dark = new Float32Array(w * h);
-        for(let y = 0; y < h; y++){
-          const fy = Math.min(bh - 1, Math.max(0, (y + 0.5) / B - 0.5)); const y0 = Math.floor(fy), y1 = Math.min(bh - 1, y0 + 1), ty = fy - y0;
-          for(let x = 0; x < w; x++){
-            const fx = Math.min(bw - 1, Math.max(0, (x + 0.5) / B - 0.5)); const x0 = Math.floor(fx), x1 = Math.min(bw - 1, x0 + 1), tx = fx - x0;
-            const paper = (bg[y0 * bw + x0] * (1 - tx) + bg[y0 * bw + x1] * tx) * (1 - ty) + (bg[y1 * bw + x0] * (1 - tx) + bg[y1 * bw + x1] * tx) * ty;
-            const j = y * w + x, i = j * 4;
-            dark[j] = 1 - Math.min(1, L[j] / paper);                  // 0 = paper, 1 = black
-          }
-        }
-        // 4. keep faint marks only next to clearly dark strokes (drops shadows and paper texture)
-        const strong = new Uint8Array(w * h);
-        for(let j = 0; j < strong.length; j++) strong[j] = dark[j] > 0.24 ? 1 : 0;
-        const R = 3, tmp = new Uint8Array(w * h), near = new Uint8Array(w * h);
-        for(let y = 0; y < h; y++){ let run = -1e9; for(let x = 0; x < w; x++){ if(strong[y * w + x]) run = x; tmp[y * w + x] = x - run <= R ? 1 : 0; }
-          run = 1e9; for(let x = w - 1; x >= 0; x--){ if(strong[y * w + x]) run = x; if(run - x <= R) tmp[y * w + x] = 1; } }
-        for(let x = 0; x < w; x++){ let run = -1e9; for(let y = 0; y < h; y++){ if(tmp[y * w + x]) run = y; near[y * w + x] = y - run <= R ? 1 : 0; }
-          run = 1e9; for(let y = h - 1; y >= 0; y--){ if(tmp[y * w + x]) run = y; if(run - y <= R) near[y * w + x] = 1; } }
-        for(let j = 0, i = 0; j < dark.length; j++, i += 4){
-          const a = near[j] ? Math.max(0, Math.min(1, (dark[j] - 0.09) / 0.2)) : 0;
-          px[i] = px[i] * 0.55; px[i + 1] = px[i + 1] * 0.55; px[i + 2] = px[i + 2] * 0.55; // deepen the ink, keep its colour
-          px[i + 3] = Math.round(255 * a);
-        }
-      }
-      // trim to the signature
-      let minX = w, minY = h, maxX = -1, maxY = -1;
-      for(let y = 0; y < h; y++) for(let x = 0; x < w; x++){
-        const i = (y * w + x) * 4;
-        const ink = removeBg ? px[i + 3] > 60 : L[y * w + x] < 200;
-        if(ink){ if(x < minX) minX = x; if(x > maxX) maxX = x; if(y < minY) minY = y; if(y > maxY) maxY = y; }
-      }
-      ctx.putImageData(data, 0, 0);
-      if(maxX < 0){ reject(new Error('No signature found in the image — try a darker pen, or untick "Remove white background".')); return; }
-      const pad = 8;
-      const cx = Math.max(0, minX - pad), cy = Math.max(0, minY - pad);
-      const cw = Math.min(w - cx, maxX - minX + 1 + pad * 2), ch = Math.min(h - cy, maxY - minY + 1 + pad * 2);
-      const outScale = Math.min(1, 900 / cw, 320 / ch);
-      const out = document.createElement('canvas'); out.width = Math.round(cw * outScale); out.height = Math.round(ch * outScale);
-      out.getContext('2d').drawImage(c, cx, cy, cw, ch, 0, 0, out.width, out.height);
-      out.toBlob(b => b ? resolve(b) : reject(new Error('Could not process the image.')), 'image/png');
-    };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Could not read that image.')); };
-    img.src = url;
-  });
-}
-function onSignatureFileChosen(){
-  const f = document.getElementById('editUserSigFile').files[0];
-  if(!f) return;
-  const removeBg = document.getElementById('editUserSigCleanBg').checked;
-  processSignatureImage(f, removeBg).then(blob => {
-    sigPendingBlob = blob;
-    const url = URL.createObjectURL(blob);
-    document.getElementById('editUserSigPreview').innerHTML = `<img src="${url}" alt="New signature">`;
-    document.getElementById('editUserSigNote').textContent = 'Preview — click "Save signature" to keep it.';
-    document.getElementById('editUserSigSaveBtn').classList.remove('hidden');
-  }).catch(err => { toast(err.message, 'err'); document.getElementById('editUserSigFile').value = ''; });
-}
-function saveUserSignature(){
-  const uid = editingUserId;
-  if(!uid || !sigPendingBlob) return;
-  const btn = document.getElementById('editUserSigSaveBtn');
-  btn.disabled = true; btn.textContent = 'Saving…';
-  const old = usersData.find(u => u.id === uid);
-  const path = `signatures/${uid}/signature_${Date.now()}.png`;
-  const ref = storage.ref(path);
-  ref.put(sigPendingBlob, { contentType: 'image/png' })
-    .then(() => ref.getDownloadURL())
-    .then(url => db.collection('users').doc(uid).update({
-      signatureURL: url, signaturePath: path, signatureUpdatedAt: firebase.firestore.FieldValue.serverTimestamp()
-    }))
-    .then(() => {
-      if(old && old.signaturePath && old.signaturePath !== path) storage.ref(old.signaturePath).delete().catch(() => {});
-      sigPendingBlob = null;
-      toast('Signature saved. It will appear on the signature sheet of files this person approves.', 'ok');
-      btn.classList.add('hidden');
-      document.getElementById('editUserSigNote').textContent = 'Saved';
-      document.getElementById('editUserSigRemoveBtn').classList.remove('hidden');
-    })
-    .catch(err => toast('Could not save the signature: ' + err.message, 'err'))
-    .finally(() => { btn.disabled = false; btn.textContent = 'Save signature'; });
-}
-function removeUserSignature(){
-  const uid = editingUserId;
-  const u = usersData.find(x => x.id === uid);
-  if(!u || !u.signatureURL) return;
-  if(!confirm(`Remove ${u.name}'s signature?`)) return;
-  db.collection('users').doc(uid).update({ signatureURL: null, signaturePath: null, signatureUpdatedAt: null })
-    .then(() => {
-      if(u.signaturePath) storage.ref(u.signaturePath).delete().catch(() => {});
-      toast('Signature removed.', 'ok');
-      renderEditUserSignature({});
-    })
-    .catch(err => toast('Could not remove: ' + err.message, 'err'));
-}
-
-/* ---------- signature sheet on publish ---------- */
-function fileKind(name){
-  const ext = (String(name || '').split('.').pop() || '').toLowerCase();
-  if(ext === 'pdf') return 'pdf';
-  if(ext === 'jpg' || ext === 'jpeg') return 'jpg';
-  if(ext === 'png') return 'png';
-  return null;
-}
-function fetchBytes(url){
-  return fetch(url).then(r => { if(!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); })
-    .catch(err => {
-      throw new Error(/Failed to fetch|NetworkError|Load failed/i.test(err.message)
-        ? "The browser wasn't allowed to read the file from Firebase Storage. The Storage bucket's CORS setting needs to be done once (see README → Signatures)."
-        : err.message);
-    });
-}
-function fileBytes(path, url){
-  return (path ? storage.ref(path).getDownloadURL() : Promise.resolve(url)).then(fetchBytes);
-}
-// Who goes on the sheet: the uploader, then every approved step in order.
-function signatureRows(v){
-  const rows = [];
-  const uploader = usersData.find(u => u.id === v.uploadedBy);
-  rows.push({ uid: v.uploadedBy, name: v.uploadedByName || (uploader && uploader.name) || '—', action: 'Prepared / Submitted', step: 'Upload', at: tsMs(v.uploadedAt) });
-  (v.steps || []).filter(s => s.decision === 'approved').sort((a, b) => a.stage - b.stage || tsMs(a.decidedAt) - tsMs(b.decidedAt)).forEach(s => {
-    const isFinal = s.stage === Math.max(...v.steps.map(x => x.stage));
-    const label = String(s.label || '').replace(/\s+—\s+.*$/, '');
-    rows.push({ uid: s.decidedBy, name: s.decidedByName || userName(s.decidedBy), action: isFinal ? 'Approved & Published' : (String(s.key).startsWith('rv_') ? 'Reviewed' : 'Approved'), step: label, at: tsMs(s.decidedAt) });
-  });
-  return rows.map(r => {
-    const u = usersData.find(x => x.id === r.uid);
-    return { ...r, role: u ? (ROLE_LABELS[u.role] || u.role || '') : '', signatureURL: u ? u.signatureURL : null, signaturePath: u ? u.signaturePath : null };
-  });
-}
-function fmtStamp(ms){
-  if(!ms) return '—';
-  return new Date(ms).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
-}
-async function buildSignedPdf(PDFLib, v, docData, srcBytes, kind, rows){
-  const { PDFDocument, StandardFonts, rgb } = PDFLib;
-  let pdf;
-  if(kind === 'pdf'){
-    pdf = await PDFDocument.load(srcBytes, { ignoreEncryption: true });
-  } else {
-    pdf = await PDFDocument.create();
-    const img = kind === 'png' ? await pdf.embedPng(srcBytes) : await pdf.embedJpg(srcBytes);
-    const maxW = 842, maxH = 1191; // fit within A3 portrait/landscape
-    const landscape = img.width > img.height;
-    const pw = landscape ? maxH : maxW, ph = landscape ? maxW : maxH;
-    const sc = Math.min((pw - 40) / img.width, (ph - 40) / img.height, 1);
-    const page = pdf.addPage([pw, ph]);
-    page.drawImage(img, { x: (pw - img.width * sc) / 2, y: (ph - img.height * sc) / 2, width: img.width * sc, height: img.height * sc });
-  }
-  const font = await pdf.embedFont(StandardFonts.Helvetica);
-  const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
-  const charset = new Set(font.getCharacterSet());
-  const safe = s => Array.from(String(s == null ? '' : s)).map(ch => charset.has(ch.codePointAt(0)) ? ch : '?').join('');
-  const fit = (s, f, size, maxW) => { s = safe(s); if(f.widthOfTextAtSize(s, size) <= maxW) return s; while(s.length > 1 && f.widthOfTextAtSize(s + '…', size) > maxW) s = s.slice(0, -1); return s + '…'; };
-  const navy = rgb(0.106, 0.227, 0.420), orange = rgb(0.953, 0.439, 0.129), grey = rgb(0.42, 0.45, 0.5), line = rgb(0.82, 0.85, 0.89), text = rgb(0.12, 0.14, 0.18);
-
-  // signature images
-  const sigImgs = await Promise.all(rows.map(r => !r.signatureURL ? null :
-    fileBytes(r.signaturePath, r.signatureURL).then(b => pdf.embedPng(b)).catch(() => null)));
-
-  const W = 595.28, H = 841.89, M = 40;                       // A4 portrait
-  const cols = [ { t: '#', w: 22 }, { t: 'Name & Role', w: 140 }, { t: 'Action / Step', w: 108 }, { t: 'Date & Time', w: 108 }, { t: 'Signature', w: W - 2 * M - 378 } ];
-  const rowH = 62;
-  const sheetPages = [];
-  let page, y;
-  const newPage = first => {
-    page = pdf.insertPage(sheetPages.length, [W, H]); sheetPages.push(page); // sheet goes at the FRONT of the file
-    page.drawRectangle({ x: 0, y: H - 64, width: W, height: 64, color: navy });
-    page.drawRectangle({ x: 0, y: H - 68, width: W, height: 4, color: orange });
-    page.drawText('MP DEVELOPERS', { x: M, y: H - 30, size: 11, font: bold, color: rgb(1, 1, 1) });
-    page.drawText(first ? 'Document Approval & Signature Sheet' : 'Document Approval & Signature Sheet (continued)', { x: M, y: H - 49, size: 15, font: bold, color: rgb(1, 1, 1) });
-    y = H - 92;
-    if(first){
-      const det = [
-        ['Drawing No.', v.docDrawingNumber], ['Title', v.docTitle], ['Project', docData.project], ['Folder', docData.folderId ? folderPath(docData.folderId) : '—'],
-        ['Document Category', docData.category], ['Version / Revision', `v${v.versionNo || 1}${v.revision ? ' / ' + v.revision : ''}`],
-        ['File', v.fileName], ['Published', fmtStamp(tsMs(v.signedAt) || Date.now())]
-      ];
-      const colW = (W - 2 * M) / 2;
-      det.forEach(([k, val], i) => {
-        const cx = M + (i % 2) * colW, cy = y - Math.floor(i / 2) * 30;
-        page.drawText(safe(k).toUpperCase(), { x: cx, y: cy, size: 7, font: bold, color: grey });
-        page.drawText(fit(val || '—', font, 10, colW - 12), { x: cx, y: cy - 12, size: 10, font, color: text });
-      });
-      y -= Math.ceil(det.length / 2) * 30 + 14;
-    }
-    // table header
-    page.drawRectangle({ x: M, y: y - 20, width: W - 2 * M, height: 20, color: rgb(0.918, 0.945, 0.984) });
-    let cx = M;
-    cols.forEach(c => { page.drawText(c.t, { x: cx + 6, y: y - 14, size: 8, font: bold, color: navy }); cx += c.w; });
-    y -= 20;
+function friendlyAuthError(err){
+  const map = {
+    'auth/email-already-in-use':'That email is already registered — try signing in instead.',
+    'auth/invalid-email':'That email address looks invalid.',
+    'auth/weak-password':'Password should be at least 6 characters.',
+    'auth/wrong-password':'Incorrect password.',
+    'auth/user-not-found':'No account found with that email.',
+    'auth/invalid-credential':'Incorrect email or password.'
   };
-  newPage(true);
-  rows.forEach((r, i) => {
-    if(y - rowH < M + 40) newPage(false);
-    const top = y;
-    page.drawLine({ start: { x: M, y: top - rowH }, end: { x: W - M, y: top - rowH }, thickness: 0.6, color: line });
-    let cx = M;
-    page.drawText(String(i + 1), { x: cx + 6, y: top - 22, size: 9, font: bold, color: grey }); cx += cols[0].w;
-    page.drawText(fit(r.name, bold, 10, cols[1].w - 10), { x: cx + 6, y: top - 22, size: 10, font: bold, color: text });
-    if(r.role) page.drawText(fit(r.role, font, 8, cols[1].w - 10), { x: cx + 6, y: top - 35, size: 8, font, color: grey });
-    cx += cols[1].w;
-    page.drawText(fit(r.action, bold, 8.5, cols[2].w - 10), { x: cx + 6, y: top - 22, size: 8.5, font: bold, color: r.action.includes('Published') ? orange : navy });
-    if(r.step) page.drawText(fit(r.step, font, 8, cols[2].w - 10), { x: cx + 6, y: top - 35, size: 8, font, color: grey });
-    cx += cols[2].w;
-    page.drawText(fit(fmtStamp(r.at), font, 8, cols[3].w - 8), { x: cx + 6, y: top - 22, size: 8, font, color: text });
-    cx += cols[3].w;
-    const img = sigImgs[i];
-    const boxW = cols[4].w - 12, boxH = rowH - 14;
-    if(img){
-      const sc = Math.min(boxW / img.width, boxH / img.height);
-      page.drawImage(img, { x: cx + 6 + (boxW - img.width * sc) / 2, y: top - 7 - boxH + (boxH - img.height * sc) / 2, width: img.width * sc, height: img.height * sc });
-    } else {
-      page.drawText('Approved electronically', { x: cx + 6, y: top - 26, size: 8.5, font, color: grey });
-      page.drawText('(no signature on file)', { x: cx + 6, y: top - 38, size: 7.5, font, color: grey });
-    }
-    y = top - rowH;
-  });
-  // footers
-  sheetPages.forEach((p, i) => {
-    p.drawLine({ start: { x: M, y: M + 22 }, end: { x: W - M, y: M + 22 }, thickness: 0.6, color: line });
-    p.drawText(safe('Approved electronically in MP DMS. Signatures are reproduced from each person\'s registered signature.'), { x: M, y: M + 10, size: 7, font, color: grey });
-    p.drawText(`Signature sheet ${i + 1} of ${sheetPages.length}`, { x: W - M - 80, y: M - 2, size: 7, font, color: grey });
-    p.drawText(safe('Generated ' + fmtStamp(Date.now())), { x: M, y: M - 2, size: 7, font, color: grey });
-  });
-  return pdf.save();
+  return map[err.code] || err.message;
 }
-// Builds the signed copy and makes it the file people open. Safe to run again.
-async function addSignatureSheet(docId, versionId, opts){
+
+function handleLogout(){
+  // A full reload on logout, rather than staying on the same page, avoids a
+  // Firestore SDK edge case where its connection can get stuck after an
+  // auth credential change mid-session. Every fresh page load has connected
+  // reliably in testing; only same-session re-auth has been flaky.
+  auth.signOut().finally(() => { window.location.reload(); });
+}
+
+auth.onAuthStateChanged(user => {
+  if(user){
+    loadUserProfile(user.uid).then(snap => {
+      if(!snap.exists){
+        showAuthError('Your account has no profile yet — ask an Admin to create one for you under Manage Users.');
+        auth.signOut();
+        return;
+      }
+      const d = snap.data();
+      if(d.enabled === false){
+        showAuthError('Your account has been disabled. Contact an Admin if this is unexpected.');
+        auth.signOut();
+        return;
+      }
+      currentUser = { uid:user.uid, email:user.email, name:d.name, role:d.role, roles:d.roles || [], department:d.department };
+      enterApp();
+    }).catch(err => {
+      console.error('Failed to load user profile:', err);
+      showAuthError('Could not reach the database (' + err.message + '). Check your connection, confirm the Firestore rules are published, and try again.');
+      auth.signOut();
+    });
+  } else {
+    currentUser = null;
+    if(typeof stopSessionListeners === 'function') stopSessionListeners();
+    document.getElementById('appShell').classList.remove('active');
+    document.getElementById('loginScreen').style.display = 'flex';
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+});
+
+function enterApp(){
+  document.getElementById('loginScreen').style.display = 'none';
+  document.getElementById('appShell').classList.add('active');
+  document.getElementById('userAvatar').textContent = initials(currentUser.name);
+  document.getElementById('userName').textContent = currentUser.name;
+  document.getElementById('userRole').textContent = ROLE_LABELS[currentUser.role] || currentUser.role;
+  if(currentUser.role === 'admin'){
+    document.getElementById('adminNavGroup').classList.remove('hidden');
+    document.getElementById('adminUsersNavBtn').classList.remove('hidden');
+    document.querySelectorAll('.admin-master-nav').forEach(b => b.classList.remove('hidden'));
+  }
+  if(typeof applyPageAccessToNav === 'function') applyPageAccessToNav(); // permissive default until listenPageAccess's live data arrives
+  if(typeof startListeners === 'function'){
+    startListeners();
+  } else {
+    console.error('startListeners is not defined — app-workflow.js failed to load.');
+    alert('app-workflow.js failed to load, so the app can only show your login. Check that app-workflow.js and app-files.js were uploaded in the same folder as index.html (exact filenames, lowercase), then hard-refresh (Ctrl+Shift+R).');
+  }
+  routeTo(history.state, location.hash, true); // open whatever the address points to (folder, document, page)
+}
+function initials(name){
+  return (name||'?').trim().split(/\s+/).slice(0,2).map(w=>w[0]).join('').toUpperCase();
+}
+
+// A one-shot .get() can throw "client is offline" while Firestore's
+// connection is still settling, even when the connection is fine moments
+// later (confirmed in Network tab as normal 200s). onSnapshot is built to
+// tolerate that — it waits and delivers data once available instead of
+// throwing, so we use it for this one-time read too, then immediately
+// unsubscribe once we have the first result.
+function loadUserProfile(uid){
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timeoutId = setTimeout(() => {
+      if(!settled){
+        settled = true;
+        unsub();
+        reject(new Error('Timed out waiting for Firestore after 20 seconds.'));
+      }
+    }, 20000);
+    const unsub = db.collection('users').doc(uid).onSnapshot(
+      snap => {
+        if(settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        unsub();
+        resolve(snap);
+      },
+      err => {
+        if(settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        reject(err);
+      }
+    );
+  });
+}
+
+/* ============================================================
+   NAVIGATION
+   Uses the History API so the browser's Back/Forward buttons move between
+   views inside the app instead of leaving it entirely — a plain SPA with
+   no routing has nothing for Back to return to, so it falls through to
+   whatever page the browser had open before this one.
+============================================================ */
+function switchView(viewId, opts){
   opts = opts || {};
-  const vRef = db.collection('documents').doc(docId).collection('versions').doc(versionId);
-  const dRef = db.collection('documents').doc(docId);
-  try{
-    // Read from the server (not the local cache) so a file published a moment ago shows as published.
-    const fresh = ref => ref.get({ source: 'server' }).catch(() => ref.get());
-    const [vSnap, dSnap] = await Promise.all([fresh(vRef), fresh(dRef)]);
-    if(!vSnap.exists || !dSnap.exists) throw new Error('Document not found.');
-    const v = vSnap.data(), docData = dSnap.data();
-    const kind = fileKind(v.fileName);
-    if(!kind){
-      await vRef.update({ signSheetStatus: 'not_supported', signSheetError: null });
-      toast(`Published. A signature sheet can only be added to PDF, JPG or PNG files — "${v.fileName}" is a ${String(v.fileName).split('.').pop().toUpperCase()} file.`, 'ok');
-      refreshDocPage(docId);
+  if(!opts.skipAccessCheck && typeof canAccessPage === 'function' && !canAccessPage(viewId)){
+    toast("You don't have access to that page.", 'err');
+    const fallback = PAGE_ACCESS_ITEMS.find(i => document.getElementById(i.key) && canAccessPage(i.key));
+    viewId = fallback ? fallback.key : 'filesView';
+  }
+  const target = document.getElementById(viewId);
+  if(!target) return;
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  target.classList.add('active');
+  const hostId = target.dataset.host || (SUBVIEW_GROUPS[viewId] ? viewId : null);
+  if(target.dataset.host) document.getElementById(target.dataset.host).classList.add('active');
+  if(hostId) syncSubViewPicker(hostId, target.dataset.host ? viewId : '');
+  const navId = viewId === 'docDetailView' ? 'filesView' : viewId;
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === navId || (!!hostId && b.dataset.view === hostId)));
+  document.getElementById('notifPanel').classList.remove('active');
+  if(viewId === 'userAccessView' && typeof populateUaUserSelect === 'function') populateUaUserSelect();
+  if(viewId === 'workflowConfigView' && typeof renderWorkflowConfigView === 'function') renderWorkflowConfigView();
+  if(typeof onFmViewShown === 'function') onFmViewShown(viewId);
+  if(!opts.skipHistory) navPush({ view: viewId }, '#' + viewId, !!opts.replace);
+}
+
+/* ---------- Browser Back / Forward ----------
+   Every place has its own address, so Back/Forward, refresh and links work:
+     #filesView (dashboard)  #folder=<id>  #alldocs  #search  #doc=<id>  #<pageId>
+   navPush adds a history entry (or replaces the current one). */
+function navPush(state, hash, replace){
+  if(replace || location.hash === hash) history.replaceState(state, '', hash);
+  else history.pushState(state, '', hash);
+}
+function routeTo(state, hash, initial){
+  const h = String(hash || '').replace(/^#/, '');
+  const st = state || {};
+  const mode = initial ? 'replace' : 'none';
+  const docId = st.doc || (h.startsWith('doc=') ? decodeURIComponent(h.slice(4)) : null);
+  if(docId){ openDocumentDetail(docId, { history: mode, direct: initial || !!st.direct }); return; }
+  const folderId = st.folder || (h.startsWith('folder=') ? decodeURIComponent(h.slice(7)) : null);
+  if(folderId){ openFmFolder(folderId, { history: mode }); return; }
+  if(h === 'alldocs'){ openFmAllDocs({ history: mode }); return; }
+  if(h === 'search' && st.crit){ runFmSearch(st.crit, st.label, { history: mode }); return; }
+  if(!h || h === 'filesView' || h === 'search' || !document.getElementById(h) || h === 'docDetailView'){ openFmDashboard({ history: mode }); return; }
+  switchView(h, { skipHistory: !initial, replace: initial });
+}
+
+/* ---------- Masters / Configurations: one page each, pick from a dropdown ----------
+   The individual admin pages are moved inside their host page at load, so each
+   keeps all its own behaviour; the dropdown just chooses which one is shown. */
+const SUBVIEW_GROUPS = {
+  mastersView: { picker: 'mastersPicker', host: 'mastersHost', empty: 'mastersEmpty', items: [
+    { group: null, list: [
+      ['projectsMasterView', 'Project Master'],
+      ['departmentsMasterView', 'Department Master'],
+      ['categoriesMasterView', 'Document Category Master'],
+      ['rolesMasterView', 'Role Master']
+    ]}
+  ]},
+  configView: { tabs: 'configTabs', pills: 'configPills', host: 'configHost', empty: 'configEmpty', items: [
+    { group: 'Workflow & Access', list: [
+      ['workflowConfigView', 'Workflow Configuration'],
+      ['statusConfigView', 'Status Labels'],
+      ['userAccessView', 'User Access']
+    ]},
+    { group: 'File Manager', list: [
+      ['rootFolderView', 'Root Folder'],
+      ['setParamView', 'Set Parameter'],
+      ['emailConfigView', 'Email Configuration'],
+      ['moveFilesView', 'Move File Location'],
+      ['transferRightsView', 'Transfer Rights']
+    ]}
+  ]}
+};
+// Configurations uses tabs (one sub-page per group, its pages as buttons); Masters uses a dropdown.
+const subViewTab = {}; // hostId -> index of the open tab
+(function initSubViews(){
+  Object.entries(SUBVIEW_GROUPS).forEach(([hostId, g]) => {
+    const host = document.getElementById(g.host);
+    const opt = ([id, label]) => `<option value="${id}">${label}</option>`;
+    if(g.tabs){
+      subViewTab[hostId] = 0;
+      document.getElementById(g.tabs).innerHTML = g.items.map((sec, i) =>
+        `<button type="button" class="cfg-tab" data-tab="${i}" onclick="openSubViewTab('${hostId}', ${i})">${sec.group}</button>`).join('');
+    } else {
+      document.getElementById(g.picker).innerHTML = '<option value="">[Select One]</option>' +
+        g.items.map(sec => sec.group ? `<optgroup label="${sec.group}">${sec.list.map(opt).join('')}</optgroup>` : sec.list.map(opt).join('')).join('');
+    }
+    g.items.forEach(sec => sec.list.forEach(([id]) => {
+      const el = document.getElementById(id);
+      if(el){ el.dataset.host = hostId; host.appendChild(el); }
+    }));
+  });
+})();
+function goSubView(hostId){
+  const id = document.getElementById(SUBVIEW_GROUPS[hostId].picker).value;
+  if(id) switchView(id); else switchView(hostId);
+}
+function openSubViewTab(hostId, i){
+  subViewTab[hostId] = i;
+  const first = SUBVIEW_GROUPS[hostId].items[i].list[0];
+  switchView(first[0]); // a sub-page opens on its first page
+}
+function syncSubViewPicker(hostId, subId){
+  const g = SUBVIEW_GROUPS[hostId];
+  document.getElementById(g.empty).classList.toggle('hidden', !!subId);
+  if(!g.tabs){ document.getElementById(g.picker).value = subId || ''; return; }
+  const found = g.items.findIndex(sec => sec.list.some(([id]) => id === subId));
+  if(found >= 0) subViewTab[hostId] = found;
+  const tab = subViewTab[hostId] || 0;
+  document.querySelectorAll(`#${g.tabs} .cfg-tab`).forEach(b => b.classList.toggle('active', +b.dataset.tab === tab));
+  document.getElementById(g.pills).innerHTML = g.items[tab].list.map(([id, label]) =>
+    `<button type="button" class="cfg-pill${id === subId ? ' active' : ''}" onclick="switchView('${id}')">${label}</button>`).join('');
+}
+
+window.addEventListener('popstate', e => {
+  if(!document.getElementById('appShell').classList.contains('active')) return; // not logged in yet
+  document.querySelectorAll('.modal-overlay.active').forEach(m => m.classList.remove('active')); // Back closes any open dialog
+  routeTo(e.state, location.hash, false);
+});
+
+/* ============================================================
+   TOASTS
+============================================================ */
+function toast(msg, type){
+  const wrap = document.getElementById('toastWrap');
+  const el = document.createElement('div');
+  el.className = 'toast' + (type ? ' '+type : '');
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+/* ============================================================
+   MODALS
+============================================================ */
+function openModal(id){
+  const el = document.getElementById(id);
+  if(!el) return;
+  el.classList.add('active');
+  // Intercept backdrop click — protected modals validate before closing,
+  // others close normally.
+  el._backdropHandler = function(e){
+    if(e.target !== el) return;
+    if(el.dataset.protected === 'true'){
+      // Highlight any unfilled required fields instead of closing
+      const missing = el.querySelectorAll('input[required], select[required]');
+      let anyEmpty = false;
+      missing.forEach(inp => {
+        if(!inp.value.trim()){
+          inp.style.borderColor = 'var(--red)';
+          inp.addEventListener('input', () => inp.style.borderColor = '', { once: true });
+          anyEmpty = true;
+        }
+      });
+      if(anyEmpty){ toast('Please fill in all required fields before closing.', 'err'); return; }
+    }
+    closeModal(id);
+  };
+  el.addEventListener('click', el._backdropHandler);
+}
+function closeModal(id){
+  const el = document.getElementById(id);
+  if(!el) return;
+  el.classList.remove('active');
+  if(el._backdropHandler){ el.removeEventListener('click', el._backdropHandler); delete el._backdropHandler; }
+}
+// Validated close for Create User — warns if mandatory fields are filled
+// but lets the user deliberately cancel with a confirm if they want to discard
+function closeCreateUserModal(){
+  const name = document.getElementById('newUserName').value.trim();
+  const email = document.getElementById('newUserEmail').value.trim();
+  const password = document.getElementById('newUserPassword').value;
+  const hasData = name || email || password;
+  if(hasData && !confirm('You have unsaved information. Are you sure you want to cancel?')) return;
+  closeModal('createUserModalOverlay');
+}
+// Clicking outside a pop-up no longer closes it (so typed data isn't lost).
+// The box gives a small nudge instead; close with ×, Cancel or the Esc key.
+document.querySelectorAll('.modal-overlay').forEach(ov => {
+  ov.addEventListener('click', e => {
+    if(e.target!==ov) return;
+    const box = ov.querySelector('.modal'); if(!box) return;
+    box.classList.remove('nudge'); void box.offsetWidth; box.classList.add('nudge');
+  });
+});
+document.addEventListener('keydown', e => {
+  if(e.key!=='Escape') return;
+  const open = [...document.querySelectorAll('.modal-overlay.active')];
+  if(!open.length) return;
+  const top = open[open.length-1];
+  const x = top.querySelector('.modal-close');
+  if(x) x.click(); else top.classList.remove('active'); // × runs any "unsaved changes" check
+});
+
+/* ============================================================
+   UPLOAD
+============================================================ */
+const dropzone = document.getElementById('dropzone');
+const fileInput = document.getElementById('fileInput');
+dropzone.addEventListener('dragover', e => { e.preventDefault(); dropzone.classList.add('drag'); });
+dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag'));
+dropzone.addEventListener('drop', e => {
+  e.preventDefault(); dropzone.classList.remove('drag');
+  if(e.dataTransfer.files.length) addSelectedFiles(e.dataTransfer.files);
+});
+fileInput.addEventListener('change', e => { if(e.target.files.length) addSelectedFiles(e.target.files); e.target.value = ''; });
+// One file = the normal form (Drawing No + Title fields). Several = a table, one row per file.
+let selectedFiles = []; // { file, drawingNumber, title, state }
+function fileDocNo(name){ const base = name.replace(/\.[^.]+$/, ''); return base.split(/\s+/)[0] || base; }
+function fileTitle(name){ return name.replace(/\.[^.]+$/, ''); }
+function addSelectedFiles(list){
+  const files = [...list];
+  if(selectedFiles.length === 0 && files.length === 1){ setSelectedFile(files[0]); return; }
+  if(selectedFiles.length === 1 && selectedFiles[0].single){ // turning a single pick into a batch: keep what was typed
+    const one = selectedFiles[0];
+    one.drawingNumber = document.getElementById('fDrawingNo').value.trim() || fileDocNo(one.file.name);
+    one.title = document.getElementById('fTitle').value.trim() || fileTitle(one.file.name);
+    one.single = false;
+  }
+  files.forEach(file => {
+    if(selectedFiles.some(x => x.file.name === file.name && x.file.size === file.size)) return; // same file twice
+    selectedFiles.push({ file, drawingNumber: fileDocNo(file.name), title: fileTitle(file.name), state: '' });
+  });
+  renderSelectedFiles();
+}
+function setSelectedFile(file){
+  selectedFiles = [{ file, single: true, drawingNumber: '', title: '', state: '' }];
+  renderSelectedFiles();
+}
+function removeSelectedFile(i){ selectedFiles.splice(i, 1); if(selectedFiles.length === 1) selectedFiles[0].single = false; renderSelectedFiles(); }
+function renderSelectedFiles(){
+  const multi = selectedFiles.length > 1 || (selectedFiles.length === 1 && !selectedFiles[0].single);
+  selectedFile = selectedFiles.length === 1 ? selectedFiles[0].file : null; // kept for older code paths
+  document.querySelectorAll('#uploadForm .single-only').forEach(el => {
+    el.classList.toggle('hidden', multi);
+    el.querySelectorAll('input').forEach(inp => inp.required = !multi);
+  });
+  document.getElementById('multiFilesWrap').classList.toggle('hidden', !multi);
+  document.getElementById('dzText').classList.toggle('hidden', !!selectedFiles.length);
+  const total = selectedFiles.reduce((a, x) => a + x.file.size, 0);
+  document.getElementById('filePillWrap').innerHTML = !selectedFiles.length ? '' : (multi
+    ? `<div class="filepill">&#128206; ${selectedFiles.length} files <span style="opacity:.7;">(${(total/1048576).toFixed(1)} MB)</span></div><div style="margin-top:6px; font-size:11.5px;">Click or drop to add more files</div>`
+    : `<div class="filepill">&#128206; ${escapeHtml(selectedFiles[0].file.name)} <span style="opacity:.7;">(${(selectedFiles[0].file.size/1024).toFixed(0)} KB)</span></div><div style="margin-top:6px; font-size:11.5px;">Click or drop to choose a different file, or add more to upload several at once</div>`);
+  if(multi) document.getElementById('multiFilesBody').innerHTML = selectedFiles.map((x, i) => {
+    const issue = validateUploadFile(x.file);
+    return `<tr>
+      <td>${i + 1}</td>
+      <td style="word-break:break-all;">${escapeHtml(x.file.name)}<div class="fm-muted" style="font-size:11px;">${(x.file.size/1024).toFixed(0)} KB</div></td>
+      <td><input type="text" value="${escapeHtml(x.drawingNumber)}" oninput="selectedFiles[${i}].drawingNumber=this.value"></td>
+      <td><input type="text" value="${escapeHtml(x.title)}" oninput="selectedFiles[${i}].title=this.value"></td>
+      <td id="mfSt${i}" style="font-size:11.5px;">${issue ? `<span style="color:var(--red);">${escapeHtml(issue.split('.')[0])}</span>` : (x.state || 'Ready')}</td>
+      <td>${x.state ? '' : `<button type="button" class="icon-btn-sm" title="Remove" onclick="removeSelectedFile(${i})">&times;</button>`}</td>
+    </tr>`;
+  }).join('');
+  const btn = document.getElementById('uploadBtn');
+  if(btn && !btn.disabled) btn.textContent = multi ? `Upload ${selectedFiles.length} Files & Submit for Review` : 'Upload & Submit for Review';
+}
+function resetUploadForm(){
+  selectedFile = null; selectedFiles = [];
+  renderSelectedFiles();
+  document.getElementById('progressWrap').style.display = 'none';
+  document.getElementById('progressBar').style.width = '0%';
+  const btn = document.getElementById('uploadBtn'); btn.disabled = false; btn.textContent = 'Upload & Submit for Review';
+}
+function closeDocSubmittedModal(){
+  closeModal('docSubmittedModalOverlay');
+  if(typeof fmLastUploadFolderId !== 'undefined' && fmLastUploadFolderId && typeof openFmFolder === 'function') openFmFolder(fmLastUploadFolderId);
+  else if(typeof openFmAllDocs === 'function') openFmAllDocs();
+}
+
+function handleUpload(ev){
+  ev.preventDefault();
+  if(!selectedFiles.length){ toast('Please choose a file to upload.', 'err'); return false; }
+  const multi = !(selectedFiles.length === 1 && selectedFiles[0].single);
+  const shared = {
+    folderId: document.getElementById('fFolder').value,
+    project: document.getElementById('fProject').value,
+    department: document.getElementById('fDepartment').value,
+    category: document.getElementById('fCategory').value,
+    revision: document.getElementById('fRevision').value.trim()
+  };
+  if(!shared.folderId){ toast('Please choose a folder.', 'err'); return false; }
+  if(!canAccessFolder(shared.folderId)){ toast("You don't have access to that folder.", 'err'); return false; }
+  const items = selectedFiles.map(x => ({
+    ...x,
+    drawingNumber: multi ? String(x.drawingNumber || '').trim() : document.getElementById('fDrawingNo').value.trim(),
+    title: multi ? String(x.title || '').trim() : document.getElementById('fTitle').value.trim()
+  }));
+  for(const it of items){
+    const issue = validateUploadFile(it.file);
+    if(issue){ toast(`${it.file.name}: ${issue}`, 'err'); return false; }
+    if(!it.drawingNumber || !it.title){ toast(`${it.file.name}: Drawing / Doc No. and Title are required.`, 'err'); return false; }
+  }
+  const resolved = resolveWorkflowForUpload(shared.folderId, shared.category);
+  if(!resolved){ toast(getUploadWorkflowIssue(shared.folderId, shared.category), 'err'); return false; }
+  const btn = document.getElementById('uploadBtn');
+  btn.disabled = true; btn.textContent = multi ? `Uploading 0 of ${items.length}…` : 'Uploading…';
+  document.getElementById('progressWrap').style.display = 'block';
+  const done = [], failed = [];
+  const totalBytes = items.reduce((a, x) => a + x.file.size, 0) || 1;
+  const sent = items.map(() => 0);
+  const setRow = (i, html) => { const el = document.getElementById('mfSt' + i); if(el) el.innerHTML = html; selectedFiles[i] && (selectedFiles[i].state = html); };
+  (async () => {
+    for(let i = 0; i < items.length; i++){
+      setRow(i, '<span style="color:var(--gold, #B85A10); font-weight:600;">Uploading&hellip;</span>');
+      try {
+        await uploadOneDocument({ ...shared, drawingNumber: items[i].drawingNumber, title: items[i].title }, items[i].file, resolved, bytes => {
+          sent[i] = bytes;
+          document.getElementById('progressBar').style.width = (sent.reduce((a, b) => a + b, 0) / totalBytes * 100) + '%';
+        });
+        done.push(items[i]); setRow(i, '<span style="color:var(--teal, #12806A); font-weight:600;">&#10003; Sent</span>');
+      } catch(err) {
+        console.error('upload failed', items[i].file.name, err);
+        failed.push({ ...items[i], err }); setRow(i, `<span style="color:var(--red);">Failed</span>`);
+      }
+      if(multi) btn.textContent = `Uploading ${i + 1} of ${items.length}…`;
+    }
+    btn.disabled = false;
+    if(!done.length){
+      toast('Upload failed: ' + (failed[0] && failed[0].err && failed[0].err.message || 'unknown error'), 'err');
+      btn.textContent = multi ? `Upload ${items.length} Files & Submit for Review` : 'Upload & Submit for Review';
       return;
     }
-    // Called straight after publishing (opts.justPublished) we already know it's published.
-    if(v.status !== 'published' && !opts.justPublished) throw new Error('Only published files get a signature sheet.');
-    const rows = signatureRows(v);
-    const missing = rows.filter(r => !r.signatureURL).map(r => r.name);
-    if(!opts.silent) toast('Adding the signature sheet…', 'ok');
-    const PDFLib = await loadPdfLib();
-    const src = await fileBytes(v.filePath, v.fileURL);
-    const bytes = await buildSignedPdf(PDFLib, v, docData, src, kind, rows);
-    const baseName = String(v.fileName || 'document').replace(/\.[^.]+$/, '');
-    const path = `documents/${docId}/${versionId}/signed_${baseName}.pdf`;
-    const ref = storage.ref(path);
-    await ref.put(new Blob([bytes], { type: 'application/pdf' }), { contentType: 'application/pdf' });
-    const url = await ref.getDownloadURL();
-    const ts = firebase.firestore.FieldValue.serverTimestamp();
-    await vRef.update({ signedFileURL: url, signedFilePath: path, signSheetStatus: 'done', signSheetError: null, signSheetAt: ts, signSheetMissing: missing });
-    if(docData.currentVersionId === versionId) await dRef.update({ currentFileURL: url, currentFileName: `signed_${baseName}.pdf`, updatedAt: ts });
-    toast(missing.length
-      ? `Signature sheet added. No signature on file for: ${missing.join(', ')} — they show as "Approved electronically". Upload their signatures in Manage Users, then use "Add signature sheet" again.`
-      : 'Signature sheet added to the published file.', 'ok');
-  } catch(err){
-    console.error('signature sheet:', err);
-    vRef.update({ signSheetStatus: 'failed', signSheetError: err.message }).catch(() => {});
-    toast('Published, but the signature sheet could not be added: ' + err.message, 'err');
-  }
-  refreshDocPage(docId);
+    fmLastUploadFolderId = shared.folderId;
+    if(failed.length){
+      // keep only the failed ones in the dialog so they can be retried
+      selectedFiles = failed.map(f => ({ file: f.file, drawingNumber: f.drawingNumber, title: f.title, state: '' }));
+      renderSelectedFiles();
+      document.getElementById('progressBar').style.width = '0%';
+      toast(`${done.length} uploaded, ${failed.length} failed. The failed file(s) are still listed; click Upload to try again.`, 'err');
+      return;
+    }
+    closeModal('uploadModalOverlay');
+    document.getElementById('uploadForm').reset();
+    resetUploadForm();
+    if(typeof refreshCategoryLinks === 'function') refreshCategoryLinks();
+    const wf = `${escapeHtml(resolved.configName)} (${resolved.steps.length} step${resolved.steps.length === 1 ? '' : 's'})`;
+    document.getElementById('docSubmittedDetails').innerHTML = done.length === 1
+      ? `<b>${escapeHtml(done[0].title)}</b><br>Folder: ${escapeHtml(folderPath(shared.folderId))}<br>Drawing No: ${escapeHtml(done[0].drawingNumber)}<br>Workflow: ${wf}`
+      : `<b>${done.length} documents</b> submitted to ${escapeHtml(folderPath(shared.folderId))}<br>Workflow: ${wf}<ul style="margin:8px 0 0 18px; max-height:160px; overflow:auto;">${done.map(d => `<li>${escapeHtml(d.drawingNumber)} &mdash; ${escapeHtml(d.title)}</li>`).join('')}</ul>`;
+    openModal('docSubmittedModalOverlay');
+  })();
+  return false;
 }
-function onDocumentPublished(docId, versionId){
-  if(dmsParams.signatureSheet === false) return;
-  addSignatureSheet(docId, versionId, { justPublished: true });
-}
-
-/* ============================================================
-   IMPORT OLD DOCUMENTS (admin)
-   Bulk-loads old files straight in as Published — no review/approval,
-   no notifications. A folder chosen from the computer is recreated as
-   DMS subfolders (existing folders with the same name are reused, so the
-   import can be re-run safely). Each file gets:
-     documents/{id}            status 'published', imported: true
-     versions/{v}              one completed step "Imported (legacy document)"
-     versions/{v}/history/{h}  action 'imported'  (null → Published)
-============================================================ */
-let imItems = [];          // { file, dirs:[...], name, size, skip:null|reason, state, folderId, docId }
-let imRunning = false, imStopRequested = false;
-const IM_JUNK = /^(thumbs\.db|desktop\.ini|\.ds_store)$/i;
-
-// Admin always; others need "Import Old Documents" ticked in User Access → Page Access.
-function canImportOldDocs(){
-  return !!currentUser && (fmIsAdmin() || (typeof canAccessPage === 'function' && canAccessPage('importDocsView')));
-}
-function goImportToFolder(folderId){
-  switchView('importDocsView');
-  populateImportDest();
-  const sel = document.getElementById('imDest');
-  if(sel && folderId) { sel.value = folderId; imRenderPreview(); }
-}
-function populateImportDest(){
-  if(!currentUser) return;
-  fillFolderSelect('imDest', folderOptions(!fmIsAdmin()), 'Select a DMS folder&hellip;');
-}
-function imFmtSize(b){
-  if(b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
-  if(b >= 1024) return Math.round(b / 1024) + ' KB';
-  return b + ' B';
-}
-function imCleanName(n){ return String(n || '').replace(/[\/\\]/g, '-').trim().slice(0, 80) || 'Folder'; }
-function imFilesChosen(input){
-  if(imRunning){ toast('An import is running. Stop it or wait until it finishes.', 'err'); input.value = ''; return; }
-  const files = [...(input.files || [])];
-  input.value = '';
-  if(!files.length) return;
-  imItems = files.map(file => {
-    const parts = String(file.webkitRelativePath || file.name).split('/').filter(Boolean);
-    return { file, rel: parts, name: file.name, size: file.size, state: 'waiting', skip: null };
-  });
-  const top = imItems[0].rel.length > 1 ? imItems[0].rel[0] : '';
-  document.getElementById('imPicked').innerHTML = top
-    ? `Folder <b>${escapeHtml(top)}</b> &middot; ${files.length} file${files.length === 1 ? '' : 's'}`
-    : `${files.length} file${files.length === 1 ? '' : 's'} chosen`;
-  imRenderPreview();
-}
-function imDirsFor(it){
-  let dirs = it.rel.slice(0, -1).map(imCleanName);
-  if(!document.getElementById('imKeepTop').checked) dirs = dirs.slice(1);
-  return dirs;
-}
-function imSkipReason(it){
-  const n = it.name;
-  if(IM_JUNK.test(n) || n.startsWith('~$') || n.startsWith('.')) return 'System / temporary file';
-  if(it.size === 0) return 'Empty file (0 bytes)';
-  if(!document.getElementById('imIgnoreLimits').checked){
-    const issue = validateUploadFile(it.file);
-    if(issue) return issue.replace(/This file is/, 'File is');
-  }
-  return null;
-}
-function imDocNo(name){
-  const base = name.replace(/\.[^.]+$/, '');
-  const mode = document.getElementById('imDocNo').value;
-  if(mode === 'blank') return '';
-  if(mode === 'name') return base;
-  return base.split(/\s+/)[0] || base;
-}
-function imRenderPreview(){
-  const card = document.getElementById('imSummaryCard'), tcard = document.getElementById('imTableCard');
-  if(!imItems.length){ card.classList.add('hidden'); tcard.classList.add('hidden'); return; }
-  const destId = document.getElementById('imDest').value;
-  const destPath = destId ? folderPath(destId) : '(choose a DMS folder)';
-  if(!imRunning) imItems.forEach(it => { if(it.state === 'waiting' || it.state === 'skipped') { it.skip = imSkipReason(it); it.state = it.skip ? 'skipped' : 'waiting'; } });
-  const ok = imItems.filter(it => !it.skip), skipped = imItems.length - ok.length;
-  const newDirs = new Set(ok.map(it => imDirsFor(it).join('/')).filter(Boolean));
-  const total = ok.reduce((a, it) => a + it.size, 0);
-  const project = document.getElementById('imProject').value || (destId ? projectNameForFolder(destId) : '');
-  document.getElementById('imSummary').innerHTML =
-    `<b>${ok.length}</b> file${ok.length === 1 ? '' : 's'} (${imFmtSize(total)}) will be imported as <b>Published</b> into <b>${escapeHtml(destPath)}</b>` +
-    (newDirs.size ? `, in ${newDirs.size} subfolder${newDirs.size === 1 ? '' : 's'}` : '') + '.' +
-    (project ? ` Project: <b>${escapeHtml(project)}</b>.` : '') +
-    (skipped ? `<br><span style="color:var(--red);">${skipped} file${skipped === 1 ? '' : 's'} will be skipped</span> (reason shown in the list).` : '');
-  card.classList.remove('hidden'); tcard.classList.remove('hidden');
-  const SHOW = 1000;
-  const rows = imItems.slice(0, SHOW).map((it, i) => {
-    const loc = [destId ? folderPath(destId).replace(/\/$/, '') : '…', ...imDirsFor(it)].join('/') + '/';
-    return `<tr><td>${i + 1}</td><td><div style="font-weight:600;">${escapeHtml(it.name)}</div><div class="fm-muted" style="font-size:11.5px;">${escapeHtml(loc)}${!it.skip ? ' &middot; No. ' + escapeHtml(imDocNo(it.name) || '—') : ''}</div></td>
-      <td>${imFmtSize(it.size)}</td><td id="imSt${i}">${imStatusHtml(it)}</td></tr>`;
-  }).join('');
-  document.getElementById('imTableBody').innerHTML = rows +
-    (imItems.length > SHOW ? `<tr><td colspan="4" class="fm-muted">&hellip; and ${imItems.length - SHOW} more (not listed, but they will be imported).</td></tr>` : '');
-}
-function imStatusHtml(it){
-  if(it.state === 'skipped') return `<span class="im-st skip">Skipped: ${escapeHtml(it.skip || '')}</span>`;
-  if(it.state === 'done') return `<span class="im-st ok">&#10003; Published</span>${it.docId ? ` &middot; <a onclick="openDocumentDetail('${it.docId}')">open</a>` : ''}`;
-  if(it.state === 'exists') return `<span class="im-st skip">Already in DMS (skipped)</span>`;
-  if(it.state === 'error') return `<span class="im-st err">Failed: ${escapeHtml(it.error || '')}</span>`;
-  if(it.state === 'uploading') return `<span class="im-st run">Uploading&hellip; ${it.pct || 0}%</span>`;
-  return '<span class="im-st">Waiting</span>';
-}
-function imSetState(i, state, extra){
-  Object.assign(imItems[i], { state }, extra || {});
-  const el = document.getElementById('imSt' + i);
-  if(el) el.innerHTML = imStatusHtml(imItems[i]);
-}
-// Find or create the DMS folder for a path under the destination; one promise per path so parallel uploads share it.
-function imEnsureFolder(destId, dirs, cache){
-  if(!dirs.length) return Promise.resolve(destId);
-  const key = dirs.join('/');
-  if(cache.has(key)) return cache.get(key);
-  const p = imEnsureFolder(destId, dirs.slice(0, -1), cache).then(parentId => {
-    const name = dirs[dirs.length - 1];
-    const existing = childFolders(parentId).find(f => f.name.trim().toLowerCase() === name.toLowerCase())
-      || (cache.created || []).find(c => c.parentId === parentId && c.name.toLowerCase() === name.toLowerCase());
-    if(existing) return existing.id;
-    const now = firebase.firestore.FieldValue.serverTimestamp();
-    return allocateFolderNo().then(no => db.collection('folders').add({
-      name, parentId, folderNo: no, description: 'Created by Import Old Documents.',
-      permissions: { users: [], roles: [], departments: [], applyToSubfolders: true },
-      reviewers: [], approvers: [], subscribers: [],
-      createdBy: currentUser.uid, createdByName: currentUser.name, createdAt: now, updatedAt: now
-    })).then(ref => { (cache.created = cache.created || []).push({ id: ref.id, parentId, name }); fmExpanded.add(parentId); return ref.id; });
-  });
-  cache.set(key, p);
-  return p;
-}
-// File names already in a folder (lower-case), fetched once per folder.
-function imExistingNames(folderId, nameCache){
-  if(!nameCache.has(folderId)){
-    nameCache.set(folderId, db.collection('documents').where('folderId', '==', folderId).get()
-      .then(snap => new Set(snap.docs.map(d => String(d.data().currentFileName || '').toLowerCase())))
-      .catch(() => new Set()));
-  }
-  return nameCache.get(folderId);
-}
-function imUploadOne(i, folderId, opts){
-  const it = imItems[i], file = it.file;
+// Uploads one file as a new document (version 1) and starts its workflow.
+function uploadOneDocument(meta, file, resolved, onBytes){
+  const initialStatus = resolved.initialStatus || 'pending_review';
   const docRef = db.collection('documents').doc();
   const versionRef = docRef.collection('versions').doc();
   const storagePath = `documents/${docRef.id}/${versionRef.id}/${file.name}`;
   const task = storage.ref(storagePath).put(file);
-  imItems[i].task = task;
-  task.on('state_changed', snap => {
-    const pct = Math.round(snap.bytesTransferred / (snap.totalBytes || 1) * 100);
-    if(pct !== it.pct) imSetState(i, 'uploading', { pct });
-  });
+  task.on('state_changed', snap => onBytes && onBytes(snap.bytesTransferred));
   return task.then(() => {
+    // Build the download URL from the path (getDownloadURL() can hang on some networks).
     const bucket = task.snapshot.ref.bucket;
-    const url = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodeURIComponent(storagePath)}?alt=media`;
+    const downloadURL = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodeURIComponent(storagePath)}?alt=media`;
     const now = firebase.firestore.FieldValue.serverTimestamp();
-    const ts = firebase.firestore.Timestamp.now();
-    const title = file.name.replace(/\.[^.]+$/, '');
-    const docNo = imDocNo(file.name);
-    const project = opts.project || projectNameForFolder(folderId) || opts.destProject || '';
-    const remarks = 'Old document imported directly as Published (no review/approval).';
-    const steps = [{ key: 'import', label: 'Imported (legacy document)', stage: 0, role: null, uid: currentUser.uid,
-      decision: 'approved', decidedBy: currentUser.uid, decidedByName: currentUser.name, decidedAt: ts, remarks }];
+    const first = resolved.steps.filter(s => s.stage === 0);
     const batch = db.batch();
     batch.set(docRef, {
-      title, drawingNumber: docNo, project, department: opts.department, category: opts.category, folderId,
-      currentFileName: file.name, currentFileURL: url, currentRevision: opts.revision,
-      currentVersionNo: 1, currentVersionId: versionRef.id, status: 'published', imported: true,
+      title: meta.title, drawingNumber: meta.drawingNumber, project: meta.project,
+      department: meta.department, category: meta.category, folderId: meta.folderId,
+      currentFileName: file.name, currentFileURL: downloadURL, currentRevision: meta.revision,
+      currentVersionNo: 1, currentVersionId: versionRef.id, status: initialStatus,
       createdBy: currentUser.uid, createdByName: currentUser.name, createdAt: now, updatedAt: now
     });
     batch.set(versionRef, {
-      versionNo: 1, revision: opts.revision, fileName: file.name, fileURL: url, filePath: storagePath,
+      versionNo: 1, revision: meta.revision, fileName: file.name, fileURL: downloadURL, filePath: storagePath,
       uploadedBy: currentUser.uid, uploadedByName: currentUser.name, uploadedAt: now,
-      status: 'published', currentStage: 1, steps, workflowConfigName: 'Import Old Documents', imported: true,
-      originalModifiedAt: file.lastModified ? firebase.firestore.Timestamp.fromMillis(file.lastModified) : null,
-      originalPath: (it.rel || []).join('/'),
-      signedBy: currentUser.name, signedByUid: currentUser.uid, signedByEmail: currentUser.email || null, signedAt: ts,
-      supersededBy: null, docTitle: title, docDrawingNumber: docNo, docProject: project, docId: docRef.id, docFolderId: folderId
+      status: initialStatus, currentStage: 0, steps: freshSteps(resolved.steps), workflowConfigName: resolved.configName,
+      signedBy: null, signedAt: null, supersededBy: null,
+      docTitle: meta.title, docDrawingNumber: meta.drawingNumber, docProject: meta.project, docId: docRef.id, docFolderId: meta.folderId
     });
     batch.set(versionRef.collection('history').doc(), {
-      action: 'imported', actor: currentUser.uid, actorName: currentUser.name, timestamp: now,
-      remarks, fromStatus: null, toStatus: 'published', allocatedTo: ''
+      action: 'uploaded', actor: currentUser.uid, actorName: currentUser.name, timestamp: now, remarks: null,
+      fromStatus: null, toStatus: initialStatus, allocatedTo: first.map(stepAssigneeLabel).join(', ')
     });
-    return batch.commit().then(() => docRef.id);
+    return batch.commit().then(() => {
+      notifyTask(first, `${meta.drawingNumber} — ${meta.title} needs your ${initialStatus === 'pending_approval' ? 'approval' : 'review'}.`, docRef.id);
+      notifySubscribers(meta.folderId, `New file in ${folderPath(meta.folderId)}: ${meta.drawingNumber} — ${meta.title}`, docRef.id);
+      return docRef.id;
+    });
   });
 }
-async function startImport(){
-  if(imRunning) return;
-  if(!canImportOldDocs()){ toast("You don't have access to Import Old Documents. Ask an Admin (Configurations → User Access).", 'err'); return; }
-  if(!fmIsAdmin() && !canAccessFolder(document.getElementById('imDest').value)){ toast("You don't have access to that folder.", 'err'); return; }
-  const destId = document.getElementById('imDest').value;
-  if(!destId){ toast('Please choose the DMS folder to import into.', 'err'); return; }
-  imRenderPreview();
-  const todo = imItems.map((it, i) => i).filter(i => !imItems[i].skip && imItems[i].state !== 'done' && imItems[i].state !== 'exists');
-  if(!todo.length){ toast('Nothing left to import.', 'err'); return; }
-  if(!confirm(`Import ${todo.length} file${todo.length === 1 ? '' : 's'} into ${folderPath(destId)} as Published?\n\nThey will skip review and approval. Keep this page open until it finishes.`)) return;
-  const opts = {
-    project: document.getElementById('imProject').value,
-    destProject: projectNameForFolder(destId),
-    department: document.getElementById('imDepartment').value,
-    category: document.getElementById('imCategory').value,
-    revision: document.getElementById('imRevision').value.trim(),
-    skipDup: document.getElementById('imSkipDup').checked
+</script>
+<!-- APP_BUILD: bump this (and the same value at the top of both .js files) on every release.
+     The ?v= makes browsers fetch the matching files instead of an old cached copy. -->
+<script src="app-workflow.js?v=2026.12.11-2"></script>
+<script src="app-files.js?v=2026.12.11-2"></script>
+<script>
+(function checkBuild(){
+  var want = '2026.12.11-2';
+  var wf = window.__BUILD_WORKFLOW, fl = window.__BUILD_FILES;
+  if(wf === want && fl === want) return;
+  // An old cached app-workflow.js / app-files.js was loaded: offer a clean reload instead of running mismatched code.
+  var bar = document.createElement('div');
+  bar.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:99999;background:#B85A10;color:#fff;padding:12px 18px;font:600 14px Inter,system-ui,sans-serif;display:flex;gap:14px;align-items:center;justify-content:center;';
+  bar.innerHTML = 'A newer version of MP DMS is available &mdash; some files are still the old cached copy. <button style="background:#fff;color:#B85A10;border:0;border-radius:6px;padding:7px 14px;font-weight:700;cursor:pointer;">Reload now</button>';
+  bar.querySelector('button').onclick = function(){ location.href = location.pathname + '?r=' + Date.now() + location.hash; };
+  document.body.appendChild(bar);
+  console.warn('MP DMS build mismatch: page', want, 'app-workflow.js', wf, 'app-files.js', fl);
+})();
+</script>
+<script>
+/* ================= THEME v2: sliding pills, icons, dark mode ================= */
+(function(){
+  const reduce = false; // always animate (Windows 'Animation effects: off' would otherwise make the pill jump)
+  const LEAD_MS = 520, TRAIL_MS = 820; // leading edge / trailing edge durations
+  const easeOut = t => 1 - Math.pow(1 - t, 3);                                   // power3.out
+  const easeIO  = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; // power3.inOut
+  // A pill behind the active item. The edge moving in the travel direction leads
+  // (fast, power3.out); the opposite edge trails (slower, power3.inOut) — so it stretches, then settles.
+  function SlidePill(box, itemSel, activeSel){
+    box.classList.add('has-slide-pill');
+    if(getComputedStyle(box).position === 'static') box.style.position = 'relative';
+    const el = document.createElement('div'); el.className = 'slide-pill'; box.prepend(el);
+    let cur = null, raf = 0;
+    const paint = r => { el.style.transform = `translate(${r.l}px, ${r.t}px)`; el.style.width = (r.r - r.l) + 'px'; el.style.height = (r.b - r.t) + 'px'; };
+    function target(){
+      const a = box.querySelector(activeSel);
+      if(!a || a.offsetParent === null) return null;
+      const br = box.getBoundingClientRect(), ar = a.getBoundingClientRect();
+      const l = ar.left - br.left + box.scrollLeft - box.clientLeft, t = ar.top - br.top + box.scrollTop - box.clientTop;
+      return { l, t, r: l + ar.width, b: t + ar.height };
+    }
+    function update(instant){
+      if(!box.contains(el)){ box.prepend(el); instant = true; } // the row was re-rendered: put the pill back
+      const to = target();
+      if(!to){ if(el.classList.contains('on')) el.classList.remove('on'); cur = null; return; }
+      if(!el.classList.contains('on')) el.classList.add('on');
+      if(!cur || instant || reduce){ cancelAnimationFrame(raf); cur = to; paint(cur); return; }
+      if(['l','t','r','b'].every(k => Math.abs(cur[k] - to[k]) < .5)) return;
+      const from = { ...cur }, start = performance.now();
+      const fwd = (to.t - from.t) + (to.l - from.l) > 0;          // moving down / right?
+      const lead = fwd ? ['r','b'] : ['l','t'], trail = fwd ? ['l','t'] : ['r','b'];
+      cancelAnimationFrame(raf);
+      (function step(now){
+        const e = now - start;
+        const pl = easeOut(Math.min(1, e / LEAD_MS)), pt = easeIO(Math.min(1, e / TRAIL_MS));
+        lead.forEach(k => cur[k] = from[k] + (to[k] - from[k]) * pl);
+        trail.forEach(k => cur[k] = from[k] + (to[k] - from[k]) * pt);
+        paint(cur);
+        if(e < TRAIL_MS) raf = requestAnimationFrame(step);
+      })(start);
+    }
+    let q = 0; const schedule = () => { cancelAnimationFrame(q); q = requestAnimationFrame(() => update(false)); };
+    new MutationObserver(list => { if(list.some(m => m.target !== el)) schedule(); })  // ignore the pill's own changes
+      .observe(box, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] });
+    window.addEventListener('resize', () => update(true));
+    if(window.ResizeObserver) new ResizeObserver(() => update(true)).observe(box);
+    update(true);
+    return { update };
+  }
+  window.SlidePill = SlidePill;
+
+  // line icons for the sidebar (replace emoji)
+  const I = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+  const ICONS = {
+    filesView: I('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
+    fmReportsView: I('<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'),
+    alertsView: I('<path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17.5v.01"/>'),
+    importDocsView: I('<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>'),
+    usersView: I('<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6 6 0 0 1 3.5 6"/>'),
+    mastersView: I('<ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>'),
+    configView: I('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>')
   };
-  imRunning = true; imStopRequested = false;
-  window.addEventListener('beforeunload', imBeforeUnload);
-  ['imStartBtn', 'imClearBtn'].forEach(id => document.getElementById(id).disabled = true);
-  document.getElementById('imStopBtn').classList.remove('hidden');
-  document.getElementById('imProgWrap').classList.remove('hidden');
-  const folderCache = new Map(), nameCache = new Map();
-  let done = 0, failed = 0, existed = 0, finished = 0, pos = 0;
-  const progress = () => {
-    const pct = Math.round(finished / todo.length * 100);
-    document.getElementById('imProgBar').style.width = pct + '%';
-    document.getElementById('imProgText').textContent = `${finished} of ${todo.length} processed · ${done} published · ${existed} already there · ${failed} failed`;
+  document.querySelectorAll('.sidebar .nav-item').forEach(b => {
+    const ic = b.querySelector('.ic'); const svg = ICONS[b.dataset.view];
+    if(ic && svg) ic.innerHTML = svg;
+  });
+
+  window.toggleTheme = function(){
+    const dark = document.documentElement.getAttribute('data-theme') !== 'dark';
+    document.documentElement.classList.add('theme-switching');
+    if(dark) document.documentElement.setAttribute('data-theme', 'dark'); else document.documentElement.removeAttribute('data-theme');
+    try{ localStorage.setItem('dmsTheme', dark ? 'dark' : 'light'); }catch(e){}
   };
-  progress();
-  const worker = async () => {
-    while(pos < todo.length && !imStopRequested){
-      const i = todo[pos++];
-      try {
-        const folderId = await imEnsureFolder(destId, imDirsFor(imItems[i]), folderCache);
-        if(opts.skipDup){
-          const names = await imExistingNames(folderId, nameCache);
-          if(names.has(imItems[i].name.toLowerCase())){ imSetState(i, 'exists'); existed++; finished++; progress(); continue; }
-          names.add(imItems[i].name.toLowerCase()); // guards against the same name twice in one run
-        }
-        imSetState(i, 'uploading', { pct: 0 });
-        const docId = await imUploadOne(i, folderId, opts);
-        imSetState(i, 'done', { docId }); done++;
-      } catch(err) {
-        imSetState(i, 'error', { error: err && err.code === 'storage/canceled' ? 'Stopped' : (err && err.message) || String(err) }); failed++;
-      }
-      finished++; progress();
-    }
-  };
-  await Promise.all([worker(), worker(), worker()]);
-  imRunning = false;
-  window.removeEventListener('beforeunload', imBeforeUnload);
-  ['imStartBtn', 'imClearBtn'].forEach(id => document.getElementById(id).disabled = false);
-  document.getElementById('imStopBtn').classList.add('hidden');
-  const msg = `${imStopRequested ? 'Import stopped' : 'Import finished'}: ${done} published${existed ? `, ${existed} already there` : ''}${failed ? `, ${failed} failed` : ''}.`;
-  toast(msg + (failed ? ' Click Start import again to retry the failed ones.' : ''), failed ? 'err' : 'ok');
-  document.getElementById('imProgText').textContent = msg;
-}
-function stopImport(){
-  if(!imRunning) return;
-  imStopRequested = true;
-  toast('Stopping after the files currently uploading…', 'ok');
-}
-function clearImport(){
-  if(imRunning) return;
-  imItems = [];
-  document.getElementById('imPicked').textContent = 'Nothing chosen yet.';
-  document.getElementById('imProgWrap').classList.add('hidden');
-  imRenderPreview();
-}
-function imBeforeUnload(e){ e.preventDefault(); e.returnValue = 'An import is still running.'; return e.returnValue; }
 
-
-/* ============================================================
-   PROJECT ↔ FOLDER MISMATCH (admin)
-   A document in a project folder should carry that project. Files moved
-   before build 2026.11.30-2 kept their old project; this finds and fixes them.
-============================================================ */
-function projectMismatches(){
-  if(!fmIsAdmin()) return [];
-  return allDocsSnapshot.filter(d => {
-    if(!d.folderId || !foldersById.has(d.folderId)) return false;
-    const want = projectNameForFolder(d.folderId);
-    return want && (d.project || '') !== want;
-  });
-}
-function renderProjectMismatchBar(){
-  const bar = document.getElementById('projMismatchBar');
-  if(!bar) return;
-  const list = projectMismatches();
-  bar.classList.toggle('hidden', !list.length);
-  if(!list.length){ bar.innerHTML = ''; return; }
-  bar.innerHTML = `<b>${list.length} document${list.length === 1 ? ' has' : 's have'} a project that doesn't match ${list.length === 1 ? 'its' : 'their'} folder</b> (e.g. ${escapeHtml(list[0].drawingNumber || list[0].title || '')}: project <i>${escapeHtml(list[0].project || '—')}</i>, folder <i>${escapeHtml(folderPath(list[0].folderId))}</i>).
-    <button class="btn btn-orange btn-sm" style="margin-left:8px;" onclick="fixProjectMismatches()">Fix project from folder</button>`;
-}
-async function fixProjectMismatches(){
-  const list = projectMismatches();
-  if(!list.length){ toast('Nothing to fix.', 'ok'); return; }
-  const lines = list.slice(0, 10).map(d => `• ${d.drawingNumber || ''} — ${d.title || ''}: ${d.project || '—'} → ${projectNameForFolder(d.folderId)}`).join('\n')
-    + (list.length > 10 ? `\n… and ${list.length - 10} more` : '');
-  if(!confirm(`Set the project from the folder for ${list.length} document(s)?\n\n${lines}`)) return;
-  try {
-    const ts = firebase.firestore.FieldValue.serverTimestamp();
-    for(let i = 0; i < list.length; i += 150){
-      const batch = db.batch();
-      list.slice(i, i + 150).forEach(d => {
-        const project = projectNameForFolder(d.folderId);
-        const ref = db.collection('documents').doc(d.id);
-        batch.update(ref, { project, updatedAt: ts });
-        if(d.currentVersionId){
-          const vRef = ref.collection('versions').doc(d.currentVersionId);
-          batch.update(vRef, { docProject: project });
-          batch.set(vRef.collection('history').doc(), {
-            action: 'project_corrected', actor: currentUser.uid, actorName: currentUser.name, timestamp: ts,
-            remarks: `Project: ${d.project || '—'} → ${project} (matches folder ${folderPath(d.folderId)})`,
-            fromStatus: d.status, toStatus: d.status, allocatedTo: ''
-          });
-        }
-      });
-      await batch.commit();
-    }
-    toast(`Project corrected on ${list.length} document(s).`, 'ok');
-  } catch(err) { toast('Could not fix: ' + err.message, 'err'); }
-}
-
-/* ============================================================
-   BULK UPLOAD (admin): users and masters from Excel / CSV
-   Flow: Download template → fill → Choose file → preview (every row checked
-   against what already exists) → Import. Rows already present are skipped,
-   so re-running the same file is safe. Nothing is written until Import.
-============================================================ */
-const XLSX_SRC = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
-let xlsxLoading = null;
-function loadXlsx(){
-  if(window.XLSX) return Promise.resolve(window.XLSX);
-  if(!xlsxLoading) xlsxLoading = new Promise((res, rej) => {
-    const sc = document.createElement('script'); sc.src = XLSX_SRC;
-    sc.onload = () => res(window.XLSX);
-    sc.onerror = () => { xlsxLoading = null; rej(new Error('Could not load the Excel reader. Check the internet connection and try again.')); };
-    document.head.appendChild(sc);
-  });
-  return xlsxLoading;
-}
-const bkNorm = v => String(v == null ? '' : v).trim();
-const bkKey = v => bkNorm(v).toLowerCase().replace(/[^a-z0-9]+/g, '');
-const bkList = v => bkNorm(v).split(/[,;]/).map(x => x.trim()).filter(Boolean);
-function bkTop(type){ return mastersData[type].filter(x => !x.parentId); }
-function bkFindTop(type, name){ const k = name.toLowerCase(); return bkTop(type).find(x => x.name.toLowerCase() === k); }
-function bkFindRoleId(name){
-  const k = name.toLowerCase();
-  return Object.keys(ROLE_LABELS).find(id => id.toLowerCase() === k || String(ROLE_LABELS[id]).toLowerCase() === k) || null;
-}
-const BULK_KINDS = {
-  users: {
-    title: 'Bulk Create Users',
-    cols: [['Name', 'fullname'], ['Email', 'emailid', 'mail'], ['Temporary Password', 'password', 'temppassword'], ['Role', 'mainrole'], ['Department', 'dept'], ['Additional Roles', 'otherroles', 'roles']],
-    sample: [['Ravi Kumar', 'ravi.kumar@mpdevelopers.com', 'Welcome@123', 'Architect', 'Design', 'PD Manager'],
-             ['Priya S', 'priya.s@mpdevelopers.com', 'Welcome@123', 'PD Manager', 'Planning', '']],
-    help: () => `One row per person. <b>Name, Email, Temporary Password</b> (6+ characters) and <b>Role</b> are required. Role, Department and Additional Roles (comma-separated) must match names in Role / Department Master. Users already in DMS (same email) are skipped. Share each person's email and temporary password with them; they can change it with <i>Forgot password?</i>.`,
-    lists: () => [['Roles', Object.values(ROLE_LABELS)], ['Departments', bkTop('departmentMasters').map(d => d.name)]]
-  },
-  projectMasters: {
-    title: 'Bulk Upload Projects',
-    cols: [['Project', 'projectname'], ['Sub-item (Tower / Block)', 'subitem', 'tower', 'block', 'towerblock']],
-    sample: [['MP Winter', 'Tower A'], ['MP Winter', 'Tower B'], ['MP Eden', '']],
-    help: () => `<b>Project</b> is required. Add a <b>Sub-item</b> (tower/block) to create it under that project; repeat the project name on each row for several sub-items. Each new project gets its folder in Files automatically, and each sub-item a subfolder.`
-  },
-  departmentMasters: {
-    title: 'Bulk Upload Departments',
-    cols: [['Department', 'departmentname', 'dept']],
-    sample: [['Design'], ['Engineering'], ['QA/QC']],
-    help: () => `One department per row. Departments that already exist are skipped.`
-  },
-  categoryMasters: {
-    title: 'Bulk Upload Document Categories',
-    cols: [['Document Category', 'category', 'categoryname'], ['Departments', 'department', 'dept'], ['Sub-item', 'subitem', 'documenttype', 'type']],
-    sample: [['Structural Drawings', 'Engineering', ''], ['Architectural Drawings', 'Design, Architecture', 'Working Drawing'], ['Legal Documents', '', '']],
-    help: () => `<b>Document Category</b> is required. <b>Departments</b> (comma-separated, from Department Master) decide where the category appears on Upload; leave it empty for <i>All departments</i>. For a category that already exists, the departments listed are added to it. <b>Sub-item</b> is optional (e.g. a document type).`,
-    lists: () => [['Departments', bkTop('departmentMasters').map(d => d.name)]]
-  },
-  roleMasters: {
-    title: 'Bulk Upload Roles',
-    cols: [['Role', 'rolename'], ['Department', 'dept']],
-    sample: [['Architect', 'Design'], ['Site Engineer', 'Engineering']],
-    help: () => `One role per row; <b>Department</b> is optional and must exist in Department Master. Roles that already exist (and Admin) are skipped.`,
-    lists: () => [['Departments', bkTop('departmentMasters').map(d => d.name)]]
+  function attach(){
+    const sb = document.querySelector('.sidebar');
+    if(sb && !sb.classList.contains('has-slide-pill')) SlidePill(sb, '.nav-item', '.nav-item.active:not(.hidden)');
+    const tabs = document.getElementById('configTabs');
+    if(tabs && !tabs.classList.contains('has-slide-pill')) SlidePill(tabs, '.cfg-tab', '.cfg-tab.active');
+    const pills = document.getElementById('configPills');
+    if(pills && !pills.classList.contains('has-slide-pill')) SlidePill(pills, '.cfg-pill', '.cfg-pill.active');
   }
-};
-let bk = { kind: null, rows: [], running: false };
-
-function openBulkUpload(kind){
-  if(!fmIsAdmin()) return;
-  const K = BULK_KINDS[kind];
-  bk = { kind, rows: [], running: false };
-  document.getElementById('bkTitle').textContent = K.title;
-  document.getElementById('bkHelp').innerHTML = K.help();
-  document.getElementById('bkFileName').textContent = '';
-  document.getElementById('bkSummary').innerHTML = '';
-  document.getElementById('bkTableWrap').classList.add('hidden');
-  document.getElementById('bkProgWrap').style.display = 'none';
-  document.getElementById('bkProgBar').style.width = '0';
-  const btn = document.getElementById('bkImportBtn'); btn.disabled = true; btn.textContent = 'Import';
-  openModal('bulkModalOverlay');
-  loadXlsx().catch(() => {}); // warm up
-}
-function closeBulkUpload(){
-  if(bk.running){ toast('An import is running; please wait until it finishes.', 'err'); return; }
-  closeModal('bulkModalOverlay');
-}
-async function downloadBulkTemplate(){
-  try {
-    const XLSX = await loadXlsx();
-    const K = BULK_KINDS[bk.kind];
-    const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.aoa_to_sheet([K.cols.map(c => c[0]), ...K.sample]);
-    ws['!cols'] = K.cols.map(c => ({ wch: Math.max(18, c[0].length + 4) }));
-    XLSX.utils.book_append_sheet(wb, ws, 'Upload');
-    if(K.lists){
-      const lists = K.lists();
-      const n = Math.max(...lists.map(l => l[1].length), 0);
-      const aoa = [lists.map(l => l[0])];
-      for(let i = 0; i < n; i++) aoa.push(lists.map(l => l[1][i] || ''));
-      const ref = XLSX.utils.aoa_to_sheet(aoa);
-      ref['!cols'] = lists.map(() => ({ wch: 26 }));
-      XLSX.utils.book_append_sheet(wb, ref, 'Valid values');
-    }
-    XLSX.writeFile(wb, `MP-DMS-${K.title.replace(/^Bulk (Upload|Create) /, '').replace(/\s+/g, '-')}-template.xlsx`);
-  } catch(err) { toast(err.message, 'err'); }
-}
-async function onBulkFileChosen(input){
-  const file = input.files && input.files[0]; input.value = '';
-  if(!file) return;
-  document.getElementById('bkFileName').textContent = file.name;
-  try {
-    const XLSX = await loadXlsx();
-    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
-    const ws = wb.Sheets[wb.SheetNames[0]];
-    const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: false });
-    const K = BULK_KINDS[bk.kind];
-    const headerIdx = aoa.findIndex(r => r.some(c => bkNorm(c)));
-    if(headerIdx < 0){ toast('The file is empty.', 'err'); return; }
-    const header = aoa[headerIdx].map(bkKey);
-    // exact heading matches first, then partial ones, never using a column twice
-    const used = new Set();
-    const colIdx = K.cols.map(names => {
-      const keys = names.map(bkKey);
-      const ix = header.findIndex((h, i) => h && !used.has(i) && keys.includes(h));
-      if(ix >= 0) used.add(ix);
-      return ix;
-    }).map((ix, ci) => {
-      if(ix >= 0) return ix;
-      const keys = K.cols[ci].map(bkKey);
-      const j = header.findIndex((h, i) => h && !used.has(i) && keys.some(k => h.startsWith(k) || k.startsWith(h)));
-      if(j >= 0) used.add(j);
-      return j;
-    });
-    if(colIdx[0] < 0){ toast(`Couldn't find the "${K.cols[0][0]}" column. Use the template's headings in the first row.`, 'err'); return; }
-    const data = aoa.slice(headerIdx + 1).filter(r => r.some(c => bkNorm(c)))
-      .map((r, i) => ({ line: headerIdx + i + 2, v: colIdx.map(ix => ix >= 0 ? bkNorm(r[ix]) : '') }));
-    if(!data.length){ toast('No data rows found under the headings.', 'err'); return; }
-    if(data.length > 2000){ toast('Please upload at most 2,000 rows at a time.', 'err'); return; }
-    bk.rows = bulkValidate(bk.kind, data);
-    renderBulkPreview();
-  } catch(err) { console.error(err); toast('Could not read the file: ' + err.message, 'err'); }
-}
-// Each row → { line, v:[...], status:'new'|'skip'|'error', msg }
-function bulkValidate(kind, data){
-  const seen = new Set();
-  if(kind === 'users'){
-    const emails = new Set(usersData.map(u => String(u.email || '').toLowerCase()));
-    return data.map(r => {
-      const [name, email, pw, role, dept, extra] = r.v;
-      const err = m => ({ ...r, status: 'error', msg: m });
-      if(!name || !email || !pw || !role) return err('Name, Email, Password and Role are required');
-      if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return err('Email looks invalid');
-      if(pw.length < 6) return err('Password needs 6+ characters');
-      const roleId = bkFindRoleId(role); if(!roleId) return err(`Role "${role}" is not in Role Master`);
-      const d = dept ? bkFindTop('departmentMasters', dept) : null; if(dept && !d) return err(`Department "${dept}" is not in Department Master`);
-      const extraIds = []; for(const x of bkList(extra)){ const id = bkFindRoleId(x); if(!id) return err(`Role "${x}" is not in Role Master`); if(id !== roleId) extraIds.push(id); }
-      const k = email.toLowerCase();
-      if(seen.has(k)) return err('Same email appears earlier in the file'); seen.add(k);
-      if(emails.has(k)) return { ...r, status: 'skip', msg: 'Already a user' };
-      return { ...r, status: 'new', msg: 'New user', data: { name, email, password: pw, role: roleId, department: d ? d.name : '', roles: [...new Set(extraIds)] } };
-    });
-  }
-  if(kind === 'departmentMasters'){
-    return data.map(r => {
-      const name = r.v[0]; const k = name.toLowerCase();
-      if(seen.has(k)) return { ...r, status: 'skip', msg: 'Repeated in the file' }; seen.add(k);
-      return bkFindTop(kind, name) ? { ...r, status: 'skip', msg: 'Already exists' } : { ...r, status: 'new', msg: 'New department', data: { name } };
-    });
-  }
-  if(kind === 'roleMasters'){
-    return data.map(r => {
-      const [name, dept] = r.v; const k = name.toLowerCase();
-      if(k === 'admin') return { ...r, status: 'skip', msg: 'Admin is built in' };
-      const d = dept ? bkFindTop('departmentMasters', dept) : null;
-      if(dept && !d) return { ...r, status: 'error', msg: `Department "${dept}" is not in Department Master` };
-      if(seen.has(k)) return { ...r, status: 'skip', msg: 'Repeated in the file' }; seen.add(k);
-      return roleMastersData.some(x => x.name.toLowerCase() === k) ? { ...r, status: 'skip', msg: 'Already exists' }
-        : { ...r, status: 'new', msg: 'New role', data: { name, department: d ? d.name : '' } };
-    });
-  }
-  // projectMasters / categoryMasters: a top-level entry plus an optional sub-item
-  const isCat = kind === 'categoryMasters';
-  const plannedParents = new Map(); // lower name -> { depts:Set }
-  return data.map(r => {
-    const name = r.v[0], deptsRaw = isCat ? r.v[1] : '', sub = isCat ? r.v[2] : r.v[1];
-    const depts = [];
-    for(const x of bkList(deptsRaw)){ const d = bkFindTop('departmentMasters', x); if(!d) return { ...r, status: 'error', msg: `Department "${x}" is not in Department Master` }; depts.push(d.name); }
-    const k = name.toLowerCase();
-    const existing = bkFindTop(kind, name);
-    const parts = [];
-    let parentNew = false, addDepts = [];
-    if(!existing && !plannedParents.has(k)){ parentNew = true; plannedParents.set(k, { depts: new Set(depts) }); parts.push(isCat ? 'New category' : 'New project'); }
-    else if(!existing){ depts.forEach(d => plannedParents.get(k).depts.add(d)); }
-    if(existing && isCat){ addDepts = depts.filter(d => !(existing.departments || []).includes(d)); if(addDepts.length) parts.push('Add departments: ' + addDepts.join(', ')); }
-    let subNew = false;
-    if(sub){
-      const sk = k + '>' + sub.toLowerCase();
-      const subExists = existing && mastersData[kind].some(x => x.parentId === existing.id && x.name.toLowerCase() === sub.toLowerCase());
-      if(!subExists && !seen.has(sk)){ subNew = true; parts.push('New sub-item'); }
-      seen.add(sk);
-    }
-    if(!parts.length) return { ...r, status: 'skip', msg: 'Already exists' };
-    return { ...r, status: 'new', msg: parts.join(' + '), data: { name, existingId: existing ? existing.id : null, parentNew, depts, addDepts, sub: subNew ? sub : '' } };
-  }).map(r => { // put the full department list on the row that creates a new category
-    if(isCat && r.status === 'new' && r.data.parentNew) r.data.depts = [...plannedParents.get(r.data.name.toLowerCase()).depts];
-    return r;
-  });
-}
-function renderBulkPreview(){
-  const K = BULK_KINDS[bk.kind];
-  const n = s => bk.rows.filter(r => r.status === s).length;
-  const shown = bk.kind === 'users' ? (r, i) => i === 2 ? '••••••' : r.v[i] : (r, i) => r.v[i];
-  document.getElementById('bkHead').innerHTML = `<tr><th style="width:46px;">Row</th>${K.cols.map(c => `<th>${escapeHtml(c[0])}</th>`).join('')}<th style="width:190px;">Result</th></tr>`;
-  document.getElementById('bkBody').innerHTML = bk.rows.map((r, ri) => `<tr>
-    <td>${r.line}</td>${K.cols.map((c, i) => `<td>${escapeHtml(shown(r, i) || '')}</td>`).join('')}
-    <td id="bkSt${ri}">${bulkStatusHtml(r)}</td></tr>`).join('');
-  document.getElementById('bkTableWrap').classList.remove('hidden');
-  const nNew = n('new'), nSkip = n('skip'), nErr = n('error');
-  document.getElementById('bkSummary').innerHTML = `<b>${nNew}</b> to import &middot; ${nSkip} already there (skipped)` +
-    (nErr ? ` &middot; <span style="color:var(--red);"><b>${nErr}</b> with errors</span> (fix them in the file and choose it again, or import the rest now)` : '');
-  const btn = document.getElementById('bkImportBtn');
-  btn.disabled = !nNew; btn.textContent = nNew ? `Import ${nNew} row${nNew === 1 ? '' : 's'}` : 'Import';
-}
-function bulkStatusHtml(r){
-  const c = { new: 'var(--teal, #12806A)', skip: 'var(--text-muted)', error: 'var(--red)', done: 'var(--teal, #12806A)', failed: 'var(--red)' }[r.status];
-  const icon = r.status === 'done' ? '&#10003; ' : r.status === 'failed' ? '&#10007; ' : '';
-  return `<span style="color:${c}; font-weight:${r.status === 'new' || r.status === 'done' ? 600 : 400};">${icon}${escapeHtml(r.msg)}</span>`;
-}
-function bkSet(ri, status, msg){ Object.assign(bk.rows[ri], { status, msg }); const el = document.getElementById('bkSt' + ri); if(el) el.innerHTML = bulkStatusHtml(bk.rows[ri]); }
-async function runBulkImport(){
-  if(bk.running) return;
-  const todo = bk.rows.map((r, i) => i).filter(i => bk.rows[i].status === 'new');
-  if(!todo.length) return;
-  if(!confirm(`${BULK_KINDS[bk.kind].title}: import ${todo.length} row(s)?`)) return;
-  bk.running = true;
-  const btn = document.getElementById('bkImportBtn'); btn.disabled = true;
-  document.getElementById('bkProgWrap').style.display = 'block';
-  const prog = k => { document.getElementById('bkProgBar').style.width = (k / todo.length * 100) + '%'; btn.textContent = `Importing ${k} of ${todo.length}…`; };
-  let ok = 0, bad = 0;
-  try {
-    if(bk.kind === 'users'){
-      const app2 = firebase.initializeApp(firebaseConfig, 'bulk-' + Date.now());
-      const auth2 = app2.auth();
-      for(let j = 0; j < todo.length; j++){
-        const ri = todo[j], d = bk.rows[ri].data;
-        try {
-          const cred = await auth2.createUserWithEmailAndPassword(d.email, d.password);
-          await db.collection('users').doc(cred.user.uid).set({
-            name: d.name, email: d.email, role: d.role, roles: d.roles, department: d.department, enabled: true,
-            createdAt: firebase.firestore.FieldValue.serverTimestamp(), createdBy: currentUser.uid
-          });
-          await auth2.signOut();
-          bkSet(ri, 'done', 'Created'); ok++;
-        } catch(err) {
-          bkSet(ri, 'failed', err.code === 'auth/email-already-in-use' ? 'Email already has a login (not in DMS users)' : friendlyAuthError(err)); bad++;
-          if(err.code === 'auth/too-many-requests'){ await new Promise(r => setTimeout(r, 4000)); }
-        }
-        prog(j + 1);
-        await new Promise(r => setTimeout(r, 250)); // gentle pace for Firebase sign-up limits
-      }
-      app2.delete().catch(() => {});
-    } else {
-      const now = firebase.firestore.FieldValue.serverTimestamp();
-      const col = db.collection(bk.kind);
-      const newIds = new Map(); // lower name -> id of a parent created in this run
-      let batch = db.batch(), inBatch = [], count = 0;
-      const flush = async () => {
-        if(!inBatch.length) return;
-        try { await batch.commit(); inBatch.forEach(ri => { bkSet(ri, 'done', bk.rows[ri].msg.replace(/^New /, 'Added ')); ok++; }); }
-        catch(err) { inBatch.forEach(ri => { bkSet(ri, 'failed', err.message); bad++; }); }
-        prog(ok + bad); batch = db.batch(); inBatch = []; count = 0;
-      };
-      for(const ri of todo){
-        const d = bk.rows[ri].data;
-        if(bk.kind === 'departmentMasters') { batch.set(col.doc(), { name: d.name, parentId: null, createdAt: now }); count++; }
-        else if(bk.kind === 'roleMasters') { batch.set(col.doc(), { name: d.name, department: d.department, createdAt: now }); count++; }
-        else {
-          let parentId = d.existingId || newIds.get(d.name.toLowerCase());
-          if(d.parentNew){
-            const ref = col.doc(); parentId = ref.id; newIds.set(d.name.toLowerCase(), ref.id);
-            const rec = { name: d.name, parentId: null, createdAt: now };
-            if(bk.kind === 'categoryMasters') rec.departments = d.depts;
-            batch.set(ref, rec); count++;
-          }
-          if(d.addDepts && d.addDepts.length && d.existingId){
-            batch.update(col.doc(d.existingId), { departments: firebase.firestore.FieldValue.arrayUnion(...d.addDepts) }); count++;
-          }
-          if(d.sub){ batch.set(col.doc(), { name: d.sub, parentId, createdAt: now }); count++; }
-        }
-        inBatch.push(ri);
-        if(count >= 400) await flush();
-      }
-      await flush();
-    }
-  } finally {
-    bk.running = false;
-    btn.textContent = 'Import'; btn.disabled = true;
-    toast(`Imported ${ok} row(s)${bad ? `, ${bad} failed (reason shown in the list)` : ''}.`, bad ? 'err' : 'ok');
-  }
-}
+  if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', attach); else attach();
+})();
+</script>
+</body>
+</html>
