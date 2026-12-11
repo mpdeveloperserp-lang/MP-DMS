@@ -7,7 +7,8 @@
 <title>MP DMS &mdash; Document Management</title>
 <link rel="icon" href="assets/mp-logo.jpg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
+<script>try{ if(localStorage.getItem("dmsTheme")==="dark") document.documentElement.setAttribute("data-theme","dark"); }catch(e){}</script>
 
 <!-- Firebase (compat SDK — simplest for a single-file, no-build app) -->
 <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js"></script>
@@ -536,6 +537,224 @@
     .fm-toolbar input{width:100%;}
   }
 </style>
+<style id="themeV2">
+/* ================================================================
+   THEME v2 — soft "Cadra" look: Outfit type, black + pale-blue accents,
+   20px cards, pill controls, sliding highlights, smooth page motion,
+   and a dark mode (html[data-theme="dark"]).
+   Overrides the base styles above; nothing else depends on it.
+================================================================ */
+:root{
+  --ink:#0F1012; --ink-2:#2A2C31; --ink-fg:#FFFFFF;
+  --sky:#C9DCF7; --sky-2:#DCE8FA; --sky-ink:#1D3A66;
+  --navy:#0F1012; --navy-dark:#000; --navy-soft:#3A3D44;
+  --teal:#1F8A5B; --teal-soft:#E3F3EA;
+  --gold:#C2481B; --gold-bright:#E4572E; --gold-soft:#FCEAE3;
+  --red:#C23A3A; --red-soft:#FBE7E7;
+  --bg:#EEEFF1; --bg-2:#F6F7F8; --card:#FFFFFF; --border:#E6E8EC; --line:#EFF0F3;
+  --text:#16171A; --text-muted:#7A7F88;
+  --radius:20px;
+  --shadow:0 1px 0 rgba(16,18,22,.03), 0 12px 32px -18px rgba(16,18,22,.18);
+  --shadow-lg:0 30px 80px -30px rgba(16,18,22,.35);
+  --display:'Outfit', system-ui, sans-serif; --body:'Outfit', system-ui, sans-serif;
+  --ease-out:cubic-bezier(.22,1,.36,1); --ease-io:cubic-bezier(.65,0,.35,1);
+  --pill-bg:#0F1012; --pill-fg:#FFFFFF;
+  --field:#FFFFFF; --hover:#F4F5F7; --thead:#F7F8FA;
+}
+html[data-theme="dark"]{
+  --ink:#F2F3F5; --ink-2:#D9DBDF; --ink-fg:#0F1012;
+  --sky:#284A78; --sky-2:#1E3250; --sky-ink:#D6E5FB;
+  --navy:#F2F3F5; --navy-soft:#B9BEC7;
+  --teal:#4CC38A; --teal-soft:#15301F;
+  --gold:#FF8A5C; --gold-bright:#FF6A3D; --gold-soft:#3A2016;
+  --red:#FF7A7A; --red-soft:#3A1A1C;
+  --bg:#0B0C0E; --bg-2:#111215; --card:#16171A; --border:#26282D; --line:#1F2125;
+  --text:#ECEDEF; --text-muted:#8C919A;
+  --shadow:0 1px 0 rgba(255,255,255,.02), 0 16px 40px -20px rgba(0,0,0,.8);
+  --shadow-lg:0 30px 80px -30px rgba(0,0,0,.9);
+  --pill-bg:#F2F3F5; --pill-fg:#0F1012;
+  --field:#1C1D21; --hover:#1E2024; --thead:#1A1B1F;
+  color-scheme:dark;
+}
+body{font-family:var(--body); letter-spacing:-.005em; background:
+  radial-gradient(1200px 600px at 85% -10%, rgba(201,220,247,.45), transparent 60%),
+  radial-gradient(900px 500px at -10% 110%, rgba(228,87,46,.06), transparent 60%), var(--bg);
+  background-attachment:fixed; transition:background-color .35s var(--ease-out), color .35s var(--ease-out);}
+html[data-theme="dark"] body{background:radial-gradient(1200px 600px at 85% -10%, rgba(40,74,120,.35), transparent 60%), var(--bg); background-attachment:fixed;}
+h1,h2,h3,h4{font-family:var(--display); color:var(--text); letter-spacing:-.02em; font-weight:600;}
+.view-head h2{font-size:30px; font-weight:500; letter-spacing:-.03em;}
+.view .view > .view-head h2{font-size:21px;}
+.view-sub{font-size:13.5px;}
+:focus-visible{outline:2px solid var(--sky-ink); outline-offset:2px;}
+
+/* page motion */
+@keyframes riseIn{from{opacity:0; transform:translateY(10px);} to{opacity:1; transform:none;}}
+.main > .view.active, #configHost > .view.active, #mastersHost > .view.active{animation:riseIn .45s var(--ease-out) both;}
+.card, .stat-card, .fm-wrap{transition:box-shadow .3s var(--ease-out), transform .3s var(--ease-out), background-color .35s var(--ease-out), border-color .35s;}
+
+/* top bar: light glass */
+.topbar{background:rgba(238,239,241,.72); backdrop-filter:saturate(1.4) blur(14px); -webkit-backdrop-filter:saturate(1.4) blur(14px); border-bottom:1px solid transparent; height:64px; padding:0 22px;}
+html[data-theme="dark"] .topbar{background:rgba(11,12,14,.72);}
+.top-title{color:var(--text); font-size:17px; font-weight:600; display:flex; align-items:center; gap:10px; letter-spacing:-.02em;}
+.top-title small{color:var(--text-muted); font-size:11px; letter-spacing:0; font-weight:400;}
+.brand-mark{width:38px; height:38px; border-radius:12px; background:var(--ink); color:var(--ink-fg); display:flex; align-items:center; justify-content:center; font-weight:700; font-size:13px; flex:none; letter-spacing:-.02em;}
+.icon-btn{width:40px; height:40px; border-radius:50%; background:var(--card); color:var(--text); box-shadow:var(--shadow); border:1px solid var(--border); transition:transform .25s var(--ease-out), background-color .3s;}
+.icon-btn:hover{background:var(--hover); transform:translateY(-1px);}
+.icon-btn svg{width:18px; height:18px;}
+.notif-dot{background:var(--gold-bright); top:-2px; right:-2px; box-shadow:0 0 0 2px var(--bg);}
+.user-chip{background:var(--card); border:1px solid var(--border); box-shadow:var(--shadow); padding:4px 14px 4px 4px; border-radius:999px;}
+.user-avatar{width:32px; height:32px; background:var(--sky); color:var(--sky-ink); font-size:12px;}
+.user-meta b{color:var(--text); font-size:13px;}
+.user-meta span{color:var(--text-muted); font-size:11px;}
+
+/* sidebar: floating rounded panel with a sliding pill */
+.sidebar{top:64px; left:14px; bottom:14px; width:206px; background:var(--card); border:1px solid var(--border); border-radius:24px; box-shadow:var(--shadow); padding:14px 10px; transition:background-color .35s var(--ease-out), border-color .35s;}
+.main{margin-left:232px; margin-top:64px; width:calc(100% - 232px); padding:22px 28px 60px;}
+.nav-group-label{font-size:10.5px; letter-spacing:.09em; margin:14px 12px 8px; color:var(--text-muted); font-weight:600;}
+.nav-item{position:relative; z-index:1; border-radius:999px; padding:10px 14px; color:var(--text); font-weight:500; font-size:14px; transition:color .28s var(--ease-out) .05s, background-color .2s;}
+.nav-item .ic{display:inline-flex; width:18px; height:18px; align-items:center; justify-content:center;}
+.nav-item .ic svg{width:18px; height:18px;}
+.nav-item:hover{background:var(--hover);}
+.has-slide-pill .nav-item.active, .has-slide-pill .nav-item.active:hover{background:transparent; color:var(--pill-fg);}
+.nav-badge{background:var(--gold-bright); border-radius:999px; min-width:20px; text-align:center; padding:1px 6px; font-weight:600;}
+.slide-pill{position:absolute; left:0; top:0; width:0; height:0; background:var(--pill-bg); border-radius:999px; z-index:0; pointer-events:none; opacity:0; transition:opacity .2s, background-color .35s;}
+.slide-pill.on{opacity:1;}
+
+/* cards */
+.card, .stat-card, .master-card, .queue-card{border-radius:var(--radius); border:1px solid var(--border); box-shadow:var(--shadow); background:var(--card);}
+.panel{padding:22px 24px;}
+.fm-wrap{border-radius:24px; overflow:hidden; background:var(--card);}
+.fm-tree-pane{background:var(--bg-2); border-radius:24px 0 0 24px;}
+.fm-tree-head input, .fm-toolbar input{border-radius:999px; background:var(--field); padding:9px 14px;}
+.fm-node{border-bottom:none; margin:1px 8px; border-radius:12px; padding:8px 10px; transition:background-color .2s, color .2s;}
+.fm-node:hover{background:var(--hover);}
+.fm-node.active{background:var(--ink); color:var(--ink-fg);}
+.fm-node.active .fm-caret{color:var(--ink-fg);}
+.fm-special{color:var(--text); border-bottom:none;}
+
+/* stat cards like the video: 1st black, 2nd pale blue, rest white */
+.stat-row, .km-stats{gap:14px;}
+.stat-card{padding:18px 20px; min-height:104px; display:flex; flex-direction:column; justify-content:flex-end;}
+.stat-card .num{font-family:var(--display); font-size:30px; font-weight:500; letter-spacing:-.03em; color:var(--text);}
+.km-stats .stat-card .num{font-size:28px;}
+.stat-card .lbl{font-size:12.5px; color:var(--text-muted); order:-1; margin:0 0 auto;}
+.stat-row > .stat-card:nth-child(1), .km-stats > .stat-card:nth-child(1){background:var(--ink); border-color:var(--ink);}
+.stat-row > .stat-card:nth-child(1) .num, .km-stats > .stat-card:nth-child(1) .num{color:var(--ink-fg);}
+.stat-row > .stat-card:nth-child(1) .lbl, .km-stats > .stat-card:nth-child(1) .lbl{color:color-mix(in srgb, var(--ink-fg) 70%, transparent);}
+.stat-row > .stat-card:nth-child(2), .km-stats > .stat-card:nth-child(2){background:var(--sky); border-color:var(--sky);}
+.stat-row > .stat-card:nth-child(2) .num, .km-stats > .stat-card:nth-child(2) .num{color:var(--sky-ink);}
+.stat-row > .stat-card:nth-child(2) .lbl, .km-stats > .stat-card:nth-child(2) .lbl{color:color-mix(in srgb, var(--sky-ink) 75%, transparent);}
+.stat-card.clickable:hover{transform:translateY(-3px); box-shadow:var(--shadow-lg);}
+.stat-card.stat-active{outline:2px solid var(--red); outline-offset:2px;}
+
+/* buttons: pills */
+.btn{border-radius:999px; padding:10px 20px; font-weight:500; font-size:14px; transition:transform .2s var(--ease-out), filter .2s, background-color .25s, box-shadow .25s;}
+.btn:hover{transform:translateY(-1px);}
+.btn:active{transform:translateY(0) scale(.98);}
+.btn-sm{padding:7px 14px; font-size:13px;}
+.btn-primary, .btn-teal{background:var(--ink); color:var(--ink-fg);}
+.btn-primary:hover, .btn-teal:hover{filter:none; box-shadow:0 10px 24px -12px rgba(0,0,0,.5);}
+.btn-ghost{background:var(--card); color:var(--text); border:1px solid var(--border);}
+.btn-ghost:hover{background:var(--hover);}
+.btn-orange, .btn-gold{background:var(--gold-bright); color:#fff;}
+.btn-outline-orange{background:var(--card); color:var(--gold); border:1px solid color-mix(in srgb, var(--gold-bright) 45%, transparent);}
+.btn-outline-orange:hover{background:var(--gold-soft);}
+.btn-red{background:var(--red); color:#fff;}
+.icon-btn-sm{border-radius:8px;}
+.icon-btn-sm:hover{background:var(--hover); color:var(--text);}
+
+/* fields */
+.field label{font-weight:500; color:var(--text-muted);}
+.field input, .field select, .field textarea, .picker-bar select, .master-add-row input, .workflow-add-row input, .workflow-add-row select, .status-edit-row input, .dual-listbox select{
+  border-radius:14px; border:1px solid var(--border); background:var(--field); color:var(--text); transition:border-color .2s, box-shadow .2s;}
+.field input:focus, .field select:focus, .field textarea:focus{border-color:var(--sky-ink); box-shadow:0 0 0 4px color-mix(in srgb, var(--sky) 55%, transparent); outline:none;}
+select{color:var(--text); background-color:var(--field);}
+
+/* tables */
+thead th{background:var(--thead); color:var(--text-muted); font-weight:600; border-bottom:1px solid var(--line);}
+tbody td{border-bottom:1px solid var(--line);}
+tbody tr{transition:background-color .18s;}
+tbody tr:hover{background:var(--hover);}
+.fm-table thead th, .doc-table th{background:var(--thead); color:var(--text-muted); border-color:var(--line);}
+.doc-table td{border-color:var(--line);}
+.doc-table tr.cur td{background:color-mix(in srgb, var(--sky) 25%, transparent);}
+.doc-table a, .report-row td a{color:var(--sky-ink);}
+html[data-theme="dark"] .doc-table a, html[data-theme="dark"] .report-row td a{color:#9EC2F5;}
+.drawing-code{background:var(--bg-2); color:var(--text); border-radius:8px;}
+
+/* status badges */
+.badge{border-radius:999px; font-weight:600; padding:4px 11px;}
+.badge.st-published{background:var(--ink); color:var(--ink-fg);}
+.badge.st-pending_review{background:var(--sky-2); color:var(--sky-ink);}
+.badge.st-pending_review .dot{background:var(--sky-ink);}
+.badge.st-approved{background:var(--teal-soft); color:var(--teal);}
+
+/* modals */
+.modal-overlay{background:rgba(12,13,16,.38); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px);}
+.modal{background:var(--card); color:var(--text); border-radius:26px; box-shadow:var(--shadow-lg); border:1px solid var(--border); animation:modalIn .42s var(--ease-out);}
+@keyframes modalIn{from{opacity:0; transform:translateY(14px) scale(.97);} to{opacity:1; transform:none;}}
+.modal-head{border-bottom-color:var(--line) !important;}
+.modal-foot{border-top-color:var(--line) !important;}
+
+/* configurations: segmented tabs + pill row (both get sliding pills) */
+.cfg-tabs-card{background:transparent; border:none; box-shadow:none; overflow:visible;}
+.cfg-tabs{display:inline-flex; position:relative; gap:2px; padding:5px; background:var(--card); border:1px solid var(--border); border-radius:999px; box-shadow:var(--shadow);}
+.cfg-tab{position:relative; z-index:1; border:0; margin:0; padding:9px 20px; border-radius:999px; font-weight:500; font-size:14px; color:var(--text-muted); background:transparent; transition:color .28s var(--ease-out) .05s;}
+.cfg-tab.active{color:var(--pill-fg); background:transparent; border:0;}
+.cfg-tabs:not(.has-slide-pill) .cfg-tab.active{background:var(--pill-bg);}
+.cfg-pills{position:relative; padding:14px 2px 4px;}
+.cfg-pill{position:relative; z-index:1; background:transparent; border:1px solid transparent; padding:8px 16px; font-weight:500; color:var(--text-muted); transition:color .28s var(--ease-out) .05s, background-color .2s;}
+.cfg-pill:hover{background:var(--hover); color:var(--text); border-color:transparent;}
+.cfg-pill.active, .cfg-pill.active:hover{background:transparent; color:var(--sky-ink); border-color:transparent;}
+.cfg-pills:not(.has-slide-pill) .cfg-pill.active{background:var(--sky);}
+.cfg-pills .slide-pill{background:var(--sky);}
+
+/* misc surfaces */
+.picker-bar{border-radius:20px;}
+.master-item{background:var(--bg-2); border-radius:12px;}
+.master-subitem{background:var(--card);}
+.fm-sub{background:var(--card); border-radius:14px; transition:transform .25s var(--ease-out), border-color .2s, background-color .2s;}
+.fm-sub:hover{transform:translateY(-2px); border-color:var(--border); background:var(--hover);}
+.fm-pop{background:var(--card); border-radius:18px;}
+.fm-desc{background:var(--bg-2);}
+.dropzone{background:var(--bg-2); border-radius:18px; border-color:var(--border); transition:border-color .2s, background-color .2s;}
+.dropzone.drag{border-color:var(--sky-ink); background:color-mix(in srgb, var(--sky) 40%, transparent); color:var(--sky-ink);}
+.dropzone strong{color:var(--text);}
+.filepill{background:var(--sky-2); color:var(--sky-ink);}
+.progress-bar{background:var(--ink);}
+.km-row:hover{background:var(--hover); border-radius:14px;}
+.km-label{color:var(--text); font-weight:600;}
+.fm-tag.project{background:var(--sky-2); color:var(--sky-ink);}
+.step-chip.pending{background:var(--bg-2); color:var(--text-muted);}
+.empty-state b{color:var(--text);}
+.auth-hint{color:var(--text-muted);}
+.setup-banner{border-radius:14px;}
+
+/* dark mode: catch light inline backgrounds set by the app's scripts */
+html[data-theme="dark"] [style*="background:#FFF6EC"], html[data-theme="dark"] [style*="background:#FFFBF5"],
+html[data-theme="dark"] [style*="background:#FBF8EF"]{background:var(--gold-soft) !important; color:var(--text);}
+html[data-theme="dark"] [style*="background:#E8F0FA"], html[data-theme="dark"] [style*="background:#EAF1FB"],
+html[data-theme="dark"] [style*="background:#F1F4F9"]{background:var(--sky-2) !important; color:var(--sky-ink) !important;}
+html[data-theme="dark"] [style*="background:#fff"], html[data-theme="dark"] [style*="background:#FAFBFC"],
+html[data-theme="dark"] [style*="background:#FBFCFD"], html[data-theme="dark"] [style*="background:#FAFBFD"],
+html[data-theme="dark"] [style*="background:#EEF0F4"]{background:var(--card) !important;}
+html[data-theme="dark"] .sig-preview{background:#fff;}
+html[data-theme="dark"] img.sig-thumb{background:#fff; border-radius:6px; padding:2px;}
+html[data-theme="dark"] .multi-up-table th{background:var(--thead);}
+
+html[data-theme="dark"] .btn-red{background:#E5484D; color:#fff;}
+html[data-theme="dark"] .btn-orange, html[data-theme="dark"] .btn-gold{color:#fff;}
+/* theme switch button icon swap */
+.theme-btn .moon{display:block;} .theme-btn .sun{display:none;}
+html[data-theme="dark"] .theme-btn .moon{display:none;} html[data-theme="dark"] .theme-btn .sun{display:block;}
+
+@media (max-width: 880px){
+  .sidebar{width:0; padding:0; border:none; left:0;}
+  .main{margin-left:0; width:100%; padding:18px 14px 60px;}
+  .view-head h2{font-size:24px;}
+}
+@media (prefers-reduced-motion: reduce){ .slide-pill{transition:none;} }
+</style>
 </head>
 <body>
 
@@ -569,17 +788,21 @@
 <div id="appShell">
   <div class="topbar">
     <div class="topbar-left">
-      <div class="top-title">MP DMS<small>Document Management</small></div>
+      <div class="top-title"><span class="brand-mark">MP</span><span>MP DMS<small>Document Management</small></span></div>
     </div>
     <div class="topbar-right">
+      <button class="icon-btn theme-btn" onclick="toggleTheme()" title="Switch light / dark" aria-label="Switch light or dark mode">
+        <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+        <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+      </button>
       <button class="icon-btn" id="notifBtn" onclick="toggleNotifPanel()" title="Notifications" aria-label="Notifications">
-        &#128276;<span class="notif-dot hidden" id="notifDot">0</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="notif-dot hidden" id="notifDot">0</span>
       </button>
       <div class="user-chip">
         <div class="user-avatar" id="userAvatar">?</div>
         <div class="user-meta"><b id="userName">&mdash;</b><span id="userRole">&mdash;</span></div>
       </div>
-      <button class="icon-btn" onclick="handleLogout()" title="Sign out" aria-label="Sign out">&#10148;</button>
+      <button class="icon-btn" onclick="handleLogout()" title="Sign out" aria-label="Sign out"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/></svg></button>
     </div>
   </div>
 
@@ -2002,11 +2225,11 @@ function uploadOneDocument(meta, file, resolved, onBytes){
 </script>
 <!-- APP_BUILD: bump this (and the same value at the top of both .js files) on every release.
      The ?v= makes browsers fetch the matching files instead of an old cached copy. -->
-<script src="app-workflow.js?v=2026.12.08-1"></script>
-<script src="app-files.js?v=2026.12.08-1"></script>
+<script src="app-workflow.js?v=2026.12.11-1"></script>
+<script src="app-files.js?v=2026.12.11-1"></script>
 <script>
 (function checkBuild(){
-  var want = '2026.12.08-1';
+  var want = '2026.12.11-1';
   var wf = window.__BUILD_WORKFLOW, fl = window.__BUILD_FILES;
   if(wf === want && fl === want) return;
   // An old cached app-workflow.js / app-files.js was loaded: offer a clean reload instead of running mismatched code.
@@ -2016,6 +2239,91 @@ function uploadOneDocument(meta, file, resolved, onBytes){
   bar.querySelector('button').onclick = function(){ location.href = location.pathname + '?r=' + Date.now() + location.hash; };
   document.body.appendChild(bar);
   console.warn('MP DMS build mismatch: page', want, 'app-workflow.js', wf, 'app-files.js', fl);
+})();
+</script>
+<script>
+/* ================= THEME v2: sliding pills, icons, dark mode ================= */
+(function(){
+  const reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const easeOut = t => 1 - Math.pow(1 - t, 3);                                   // power3.out
+  const easeIO  = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; // power3.inOut
+  // A pill behind the active item. The edge moving in the travel direction leads
+  // (fast, power3.out); the opposite edge trails (slower, power3.inOut) — so it stretches, then settles.
+  function SlidePill(box, itemSel, activeSel){
+    box.classList.add('has-slide-pill');
+    if(getComputedStyle(box).position === 'static') box.style.position = 'relative';
+    const el = document.createElement('div'); el.className = 'slide-pill'; box.prepend(el);
+    let cur = null, raf = 0;
+    const paint = r => { el.style.transform = `translate(${r.l}px, ${r.t}px)`; el.style.width = (r.r - r.l) + 'px'; el.style.height = (r.b - r.t) + 'px'; };
+    function target(){
+      const a = box.querySelector(activeSel);
+      if(!a || a.offsetParent === null) return null;
+      const br = box.getBoundingClientRect(), ar = a.getBoundingClientRect();
+      const l = ar.left - br.left + box.scrollLeft - box.clientLeft, t = ar.top - br.top + box.scrollTop - box.clientTop;
+      return { l, t, r: l + ar.width, b: t + ar.height };
+    }
+    function update(instant){
+      if(!box.contains(el)){ box.prepend(el); instant = true; } // the row was re-rendered: put the pill back
+      const to = target();
+      if(!to){ if(el.classList.contains('on')) el.classList.remove('on'); cur = null; return; }
+      if(!el.classList.contains('on')) el.classList.add('on');
+      if(!cur || instant || reduce){ cancelAnimationFrame(raf); cur = to; paint(cur); return; }
+      if(['l','t','r','b'].every(k => Math.abs(cur[k] - to[k]) < .5)) return;
+      const from = { ...cur }, start = performance.now();
+      const fwd = (to.t - from.t) + (to.l - from.l) > 0;          // moving down / right?
+      const lead = fwd ? ['r','b'] : ['l','t'], trail = fwd ? ['l','t'] : ['r','b'];
+      cancelAnimationFrame(raf);
+      (function step(now){
+        const e = now - start;
+        const pl = easeOut(Math.min(1, e / 360)), pt = easeIO(Math.min(1, e / 550));
+        lead.forEach(k => cur[k] = from[k] + (to[k] - from[k]) * pl);
+        trail.forEach(k => cur[k] = from[k] + (to[k] - from[k]) * pt);
+        paint(cur);
+        if(e < 550) raf = requestAnimationFrame(step);
+      })(start);
+    }
+    let q = 0; const schedule = () => { cancelAnimationFrame(q); q = requestAnimationFrame(() => update(false)); };
+    new MutationObserver(list => { if(list.some(m => m.target !== el)) schedule(); })  // ignore the pill's own changes
+      .observe(box, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] });
+    window.addEventListener('resize', () => update(true));
+    if(window.ResizeObserver) new ResizeObserver(() => update(true)).observe(box);
+    update(true);
+    return { update };
+  }
+  window.SlidePill = SlidePill;
+
+  // line icons for the sidebar (replace emoji)
+  const I = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+  const ICONS = {
+    filesView: I('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
+    fmReportsView: I('<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'),
+    alertsView: I('<path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17.5v.01"/>'),
+    importDocsView: I('<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>'),
+    usersView: I('<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6 6 0 0 1 3.5 6"/>'),
+    mastersView: I('<ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>'),
+    configView: I('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>')
+  };
+  document.querySelectorAll('.sidebar .nav-item').forEach(b => {
+    const ic = b.querySelector('.ic'); const svg = ICONS[b.dataset.view];
+    if(ic && svg) ic.innerHTML = svg;
+  });
+
+  window.toggleTheme = function(){
+    const dark = document.documentElement.getAttribute('data-theme') !== 'dark';
+    document.documentElement.classList.add('theme-switching');
+    if(dark) document.documentElement.setAttribute('data-theme', 'dark'); else document.documentElement.removeAttribute('data-theme');
+    try{ localStorage.setItem('dmsTheme', dark ? 'dark' : 'light'); }catch(e){}
+  };
+
+  function attach(){
+    const sb = document.querySelector('.sidebar');
+    if(sb && !sb.classList.contains('has-slide-pill')) SlidePill(sb, '.nav-item', '.nav-item.active:not(.hidden)');
+    const tabs = document.getElementById('configTabs');
+    if(tabs && !tabs.classList.contains('has-slide-pill')) SlidePill(tabs, '.cfg-tab', '.cfg-tab.active');
+    const pills = document.getElementById('configPills');
+    if(pills && !pills.classList.contains('has-slide-pill')) SlidePill(pills, '.cfg-pill', '.cfg-pill.active');
+  }
+  if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', attach); else attach();
 })();
 </script>
 </body>
