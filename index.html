@@ -750,6 +750,9 @@ html[data-theme="dark"] .app-watermark{opacity:.08; filter:brightness(1.5) satur
 #appShell:not(.active) .app-watermark{display:none;}
 @media (max-width: 880px){ .app-watermark{left:50%; width:70vw;} }
 @media print{ .app-watermark{display:none;} }
+.login-foot{padding-bottom:14px;}
+.made-by{margin-top:6px; font-size:11px; color:var(--text-muted); letter-spacing:.02em;}
+.made-by b{color:var(--text); letter-spacing:.02em;}
 /* theme switch button icon swap */
 .theme-btn .moon{display:block;} .theme-btn .sun{display:none;}
 html[data-theme="dark"] .theme-btn .moon{display:none;} html[data-theme="dark"] .theme-btn .sun{display:block;}
@@ -784,7 +787,7 @@ html[data-theme="dark"] .theme-btn .moon{display:none;} html[data-theme="dark"] 
       <button class="login-btn" type="submit" id="loginBtn">Sign In</button>
     </form>
     <div class="login-help">Accounts are created by your Admin &mdash; there's no self-registration. Don't have one yet? Ask the ERP team.</div>
-    <div class="login-foot"><b>TRUST <span>FOREVER</span></b><br>&copy; <span id="loginYear">2026</span> MP Developers Pvt Ltd</div>
+    <div class="login-foot"><b>TRUST <span>FOREVER</span></b><br>&copy; <span id="loginYear">2026</span> MP Developers Pvt Ltd<div class="made-by">Created by <b>ERP Team</b> &middot; Saravanan</div></div>
   </div>
 </div>
 
@@ -2231,11 +2234,11 @@ function uploadOneDocument(meta, file, resolved, onBytes){
 </script>
 <!-- APP_BUILD: bump this (and the same value at the top of both .js files) on every release.
      The ?v= makes browsers fetch the matching files instead of an old cached copy. -->
-<script src="app-workflow.js?v=2026.12.11-4"></script>
-<script src="app-files.js?v=2026.12.11-4"></script>
+<script src="app-workflow.js?v=2026.12.11-5"></script>
+<script src="app-files.js?v=2026.12.11-5"></script>
 <script>
 (function checkBuild(){
-  var want = '2026.12.11-4';
+  var want = '2026.12.11-5';
   var wf = window.__BUILD_WORKFLOW, fl = window.__BUILD_FILES;
   if(wf === want && fl === want) return;
   // An old cached app-workflow.js / app-files.js was loaded: offer a clean reload instead of running mismatched code.
