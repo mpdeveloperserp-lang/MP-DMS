@@ -327,6 +327,15 @@
   .modal-overlay.active{display:flex;}
   .modal{background:#fff; border-radius:14px; width:100%; max-width:560px; box-shadow:0 30px 70px -20px rgba(0,0,0,.4); animation:pop .16s ease;}
   .modal.wide{max-width:760px;}
+  .cfg-tabs-card{padding:0; margin-bottom:16px; overflow:hidden;}
+  .cfg-tabs{display:flex; border-bottom:1px solid var(--border); background:var(--bg);}
+  .cfg-tab{border:0; background:none; padding:13px 22px; font-weight:700; font-size:14px; color:var(--text-muted); cursor:pointer; border-bottom:3px solid transparent; margin-bottom:-1px; width:auto;}
+  .cfg-tab:hover{color:var(--navy, #1F3A68);}
+  .cfg-tab.active{color:var(--navy, #1F3A68); border-bottom-color:var(--gold-bright, #E8892B); background:#fff;}
+  .cfg-pills{display:flex; flex-wrap:wrap; gap:8px; padding:14px 18px;}
+  .cfg-pill{border:1px solid var(--border); background:#fff; border-radius:20px; padding:7px 16px; font-size:13px; font-weight:600; color:var(--text); cursor:pointer; width:auto;}
+  .cfg-pill:hover{border-color:var(--gold-bright, #E8892B); color:var(--gold, #B85A10);}
+  .cfg-pill.active{background:var(--navy, #1F3A68); border-color:var(--navy, #1F3A68); color:#fff;}
   .multi-up-table{width:100%; border-collapse:collapse; font-size:12.5px;} .multi-up-table th{position:sticky; top:0; background:var(--bg); text-align:left; padding:6px 8px; font-size:11px; text-transform:uppercase; color:var(--text-muted);} .multi-up-table td{padding:4px 8px; border-top:1px solid var(--border); vertical-align:middle;} .multi-up-table input{padding:5px 8px; font-size:12.5px; margin:0;}
   .im-check{display:flex; gap:8px; align-items:center; font-size:13px; margin-top:8px; cursor:pointer;}
   .im-check input{width:auto; margin:0;}
@@ -653,12 +662,11 @@
     <!-- ---------------- CONFIGURATIONS (one page, pick a configuration) ---------------- -->
     <div class="view" id="configView">
       <div class="view-head"><h2>Configurations</h2></div>
-      <div class="card panel picker-bar">
-        <label for="configPicker">Configuration <span style="color:var(--red);">*</span></label>
-        <select id="configPicker" onchange="goSubView('configView')"></select>
-        <button class="btn btn-primary btn-sm" style="width:auto;" onclick="goSubView('configView')">Go</button>
+      <div class="card cfg-tabs-card">
+        <div class="cfg-tabs" id="configTabs"></div>
+        <div class="cfg-pills" id="configPills"></div>
       </div>
-      <div class="subview-empty" id="configEmpty">Select a configuration to open it.</div>
+      <div class="subview-empty" id="configEmpty">Choose a page above.</div>
       <div id="configHost"></div>
     </div>
 
@@ -850,7 +858,7 @@
 
     <!-- ---------------- MANAGE USERS VIEW (admin only) ---------------- -->
     <div class="view" id="usersView">
-      <div class="view-head"><h2>Manage Users</h2><button class="btn btn-teal" onclick="openCreateUserModal()">+ Create User</button></div>
+      <div class="view-head"><h2>Manage Users</h2><div style="display:flex; gap:8px;"><button class="btn btn-outline-orange" onclick="openBulkUpload('users')">&#8679; Bulk Upload</button><button class="btn btn-teal" onclick="openCreateUserModal()">+ Create User</button></div></div>
       <div class="view-sub">Create accounts and enable/disable access. There's no public self-registration &mdash; this is the only way new accounts get created.</div>
       <div class="card">
         <table>
@@ -864,21 +872,21 @@
 
     <!-- ---------------- MANAGE PROJECTS VIEW (admin only) ---------------- -->
     <div class="view" id="projectsMasterView">
-      <div class="view-head"><h2>Manage Projects</h2><button class="btn btn-teal" onclick="openCreateMasterModal('projectMasters')">+ Create Project</button></div>
+      <div class="view-head"><h2>Manage Projects</h2><div style="display:flex; gap:8px;"><button class="btn btn-outline-orange" onclick="openBulkUpload('projectMasters')">&#8679; Bulk Upload</button><button class="btn btn-teal" onclick="openCreateMasterModal('projectMasters')">+ Create Project</button></div></div>
       <div class="view-sub">Feeds the Project dropdown on Upload and the document filters. <b>Each project automatically gets a folder in Files</b>, and each sub-item gets a subfolder inside it. Click an entry to expand and add sub-items (e.g. towers/blocks) under it. Entries in use by an existing document can't be edited or deleted.</div>
       <div class="card panel" style="max-width:640px;" id="projectsMasterPanel"></div>
     </div>
 
     <!-- ---------------- MANAGE DEPARTMENTS VIEW (admin only) ---------------- -->
     <div class="view" id="departmentsMasterView">
-      <div class="view-head"><h2>Manage Departments</h2><button class="btn btn-teal" onclick="openCreateMasterModal('departmentMasters')">+ Create Department</button></div>
+      <div class="view-head"><h2>Manage Departments</h2><div style="display:flex; gap:8px;"><button class="btn btn-outline-orange" onclick="openBulkUpload('departmentMasters')">&#8679; Bulk Upload</button><button class="btn btn-teal" onclick="openCreateMasterModal('departmentMasters')">+ Create Department</button></div></div>
       <div class="view-sub">Feeds the Department dropdown on Upload, Create User, and the Documents filter. Entries in use can't be edited or deleted.</div>
       <div class="card panel" style="max-width:640px;" id="departmentsMasterPanel"></div>
     </div>
 
     <!-- ---------------- MANAGE CATEGORIES VIEW (admin only) ---------------- -->
     <div class="view" id="categoriesMasterView">
-      <div class="view-head"><h2>Manage Document Categories</h2><button class="btn btn-teal" onclick="openCreateMasterModal('categoryMasters')">+ Create Document Category</button></div>
+      <div class="view-head"><h2>Manage Document Categories</h2><div style="display:flex; gap:8px;"><button class="btn btn-outline-orange" onclick="openBulkUpload('categoryMasters')">&#8679; Bulk Upload</button><button class="btn btn-teal" onclick="openCreateMasterModal('categoryMasters')">+ Create Document Category</button></div></div>
       <div class="view-sub">Feeds the Document Category dropdown on Upload, Import and the Documents filter. <b>Click &#127970; Departments on a category to choose which departments it belongs to</b>; Upload then shows only the categories of the department picked. A category with no departments set is shown for every department. Click an entry to add sub-items (e.g. document types). Entries in use can't be renamed or deleted.</div>
       <div class="card panel" style="max-width:640px;" id="categoriesMasterPanel"></div>
     </div>
@@ -886,7 +894,7 @@
 
     <!-- ---------------- MANAGE ROLES VIEW (admin only) ---------------- -->
     <div class="view" id="rolesMasterView">
-      <div class="view-head"><h2>Manage Roles</h2><button class="btn btn-teal" onclick="openCreateRoleModal()">+ Create Role</button></div>
+      <div class="view-head"><h2>Manage Roles</h2><div style="display:flex; gap:8px;"><button class="btn btn-outline-orange" onclick="openBulkUpload('roleMasters')">&#8679; Bulk Upload</button><button class="btn btn-teal" onclick="openCreateRoleModal()">+ Create Role</button></div></div>
       <div class="view-sub">Feeds the Role dropdown on Create User and Workflow Configuration. Renaming a role is always safe (accounts reference the role by ID, not name) &mdash; but a role assigned to an existing user or workflow step can't be deleted. <b>Admin</b> is a built-in role and can't be edited or removed.</div>
       <div class="card panel" style="max-width:640px;" id="rolesMasterPanel"></div>
     </div>
@@ -1167,6 +1175,31 @@
     <div class="modal-foot">
       <button class="btn btn-ghost" onclick="closeModal('createFolderModalOverlay')">Cancel</button>
       <button class="btn btn-orange" id="cfConfirmBtn" onclick="submitCreateFolder()">Create</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- BULK UPLOAD MODAL (users + masters) ---------------- -->
+<div class="modal-overlay" id="bulkModalOverlay">
+  <div class="modal" style="max-width:880px;">
+    <div class="modal-head"><h3 id="bkTitle">Bulk Upload</h3><button class="modal-close" onclick="closeBulkUpload()">&times;</button></div>
+    <div class="modal-body">
+      <div class="auth-hint" style="margin:0 0 12px;" id="bkHelp"></div>
+      <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
+        <button type="button" class="btn btn-ghost btn-sm" onclick="downloadBulkTemplate()">&#11015; Download template (Excel)</button>
+        <button type="button" class="btn btn-outline-orange btn-sm" onclick="document.getElementById('bkFile').click()">Choose Excel / CSV file&hellip;</button>
+        <input type="file" id="bkFile" accept=".xlsx,.xls,.csv" hidden onchange="onBulkFileChosen(this)">
+        <span class="fm-muted" style="font-size:12.5px;" id="bkFileName"></span>
+      </div>
+      <div id="bkSummary" style="font-size:13.5px; margin-bottom:8px;"></div>
+      <div id="bkTableWrap" class="hidden" style="max-height:340px; overflow:auto; border:1px solid var(--border); border-radius:8px;">
+        <table class="multi-up-table"><thead id="bkHead"></thead><tbody id="bkBody"></tbody></table>
+      </div>
+      <div class="progress-wrap" id="bkProgWrap"><div class="progress-bar" id="bkProgBar"></div></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeBulkUpload()">Close</button>
+      <button class="btn btn-teal" id="bkImportBtn" disabled onclick="runBulkImport()">Import</button>
     </div>
   </div>
 </div>
@@ -1640,7 +1673,7 @@ const SUBVIEW_GROUPS = {
       ['rolesMasterView', 'Role Master']
     ]}
   ]},
-  configView: { picker: 'configPicker', host: 'configHost', empty: 'configEmpty', items: [
+  configView: { tabs: 'configTabs', pills: 'configPills', host: 'configHost', empty: 'configEmpty', items: [
     { group: 'Workflow & Access', list: [
       ['workflowConfigView', 'Workflow Configuration'],
       ['statusConfigView', 'Status Labels'],
@@ -1655,12 +1688,20 @@ const SUBVIEW_GROUPS = {
     ]}
   ]}
 };
+// Configurations uses tabs (one sub-page per group, its pages as buttons); Masters uses a dropdown.
+const subViewTab = {}; // hostId -> index of the open tab
 (function initSubViews(){
   Object.entries(SUBVIEW_GROUPS).forEach(([hostId, g]) => {
     const host = document.getElementById(g.host);
     const opt = ([id, label]) => `<option value="${id}">${label}</option>`;
-    document.getElementById(g.picker).innerHTML = '<option value="">[Select One]</option>' +
-      g.items.map(sec => sec.group ? `<optgroup label="${sec.group}">${sec.list.map(opt).join('')}</optgroup>` : sec.list.map(opt).join('')).join('');
+    if(g.tabs){
+      subViewTab[hostId] = 0;
+      document.getElementById(g.tabs).innerHTML = g.items.map((sec, i) =>
+        `<button type="button" class="cfg-tab" data-tab="${i}" onclick="openSubViewTab('${hostId}', ${i})">${sec.group}</button>`).join('');
+    } else {
+      document.getElementById(g.picker).innerHTML = '<option value="">[Select One]</option>' +
+        g.items.map(sec => sec.group ? `<optgroup label="${sec.group}">${sec.list.map(opt).join('')}</optgroup>` : sec.list.map(opt).join('')).join('');
+    }
     g.items.forEach(sec => sec.list.forEach(([id]) => {
       const el = document.getElementById(id);
       if(el){ el.dataset.host = hostId; host.appendChild(el); }
@@ -1671,10 +1712,21 @@ function goSubView(hostId){
   const id = document.getElementById(SUBVIEW_GROUPS[hostId].picker).value;
   if(id) switchView(id); else switchView(hostId);
 }
+function openSubViewTab(hostId, i){
+  subViewTab[hostId] = i;
+  const first = SUBVIEW_GROUPS[hostId].items[i].list[0];
+  switchView(first[0]); // a sub-page opens on its first page
+}
 function syncSubViewPicker(hostId, subId){
   const g = SUBVIEW_GROUPS[hostId];
-  document.getElementById(g.picker).value = subId || '';
   document.getElementById(g.empty).classList.toggle('hidden', !!subId);
+  if(!g.tabs){ document.getElementById(g.picker).value = subId || ''; return; }
+  const found = g.items.findIndex(sec => sec.list.some(([id]) => id === subId));
+  if(found >= 0) subViewTab[hostId] = found;
+  const tab = subViewTab[hostId] || 0;
+  document.querySelectorAll(`#${g.tabs} .cfg-tab`).forEach(b => b.classList.toggle('active', +b.dataset.tab === tab));
+  document.getElementById(g.pills).innerHTML = g.items[tab].list.map(([id, label]) =>
+    `<button type="button" class="cfg-pill${id === subId ? ' active' : ''}" onclick="switchView('${id}')">${label}</button>`).join('');
 }
 
 window.addEventListener('popstate', e => {
@@ -1950,11 +2002,11 @@ function uploadOneDocument(meta, file, resolved, onBytes){
 </script>
 <!-- APP_BUILD: bump this (and the same value at the top of both .js files) on every release.
      The ?v= makes browsers fetch the matching files instead of an old cached copy. -->
-<script src="app-workflow.js?v=2026.11.30-3"></script>
-<script src="app-files.js?v=2026.11.30-3"></script>
+<script src="app-workflow.js?v=2026.12.08-1"></script>
+<script src="app-files.js?v=2026.12.08-1"></script>
 <script>
 (function checkBuild(){
-  var want = '2026.11.30-3';
+  var want = '2026.12.08-1';
   var wf = window.__BUILD_WORKFLOW, fl = window.__BUILD_FILES;
   if(wf === want && fl === want) return;
   // An old cached app-workflow.js / app-files.js was loaded: offer a clean reload instead of running mismatched code.
