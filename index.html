@@ -51,9 +51,7 @@
   button{font-family:var(--body); cursor:pointer;}
   input,select,textarea{font-family:var(--body);}
   :focus-visible{outline:2px solid var(--gold-bright); outline-offset:2px;}
-  @media (prefers-reduced-motion: reduce){
-    *{animation-duration:0.001ms !important; transition-duration:0.001ms !important;}
-  }
+
   .hidden{display:none !important;}
 
   /* ---------- Login ---------- */
@@ -589,7 +587,7 @@ h1,h2,h3,h4{font-family:var(--display); color:var(--text); letter-spacing:-.02em
 
 /* page motion */
 @keyframes riseIn{from{opacity:0; transform:translateY(10px);} to{opacity:1; transform:none;}}
-.main > .view.active, #configHost > .view.active, #mastersHost > .view.active{animation:riseIn .45s var(--ease-out) both;}
+.main > .view.active, #configHost > .view.active, #mastersHost > .view.active{animation:riseIn .6s var(--ease-out) both;}
 .card, .stat-card, .fm-wrap{transition:box-shadow .3s var(--ease-out), transform .3s var(--ease-out), background-color .35s var(--ease-out), border-color .35s;}
 
 /* top bar: light glass */
@@ -611,7 +609,7 @@ html[data-theme="dark"] .topbar{background:rgba(11,12,14,.72);}
 .sidebar{top:64px; left:14px; bottom:14px; width:206px; background:var(--card); border:1px solid var(--border); border-radius:24px; box-shadow:var(--shadow); padding:14px 10px; transition:background-color .35s var(--ease-out), border-color .35s;}
 .main{margin-left:232px; margin-top:64px; width:calc(100% - 232px); padding:22px 28px 60px;}
 .nav-group-label{font-size:10.5px; letter-spacing:.09em; margin:14px 12px 8px; color:var(--text-muted); font-weight:600;}
-.nav-item{position:relative; z-index:1; border-radius:999px; padding:10px 14px; color:var(--text); font-weight:500; font-size:14px; transition:color .28s var(--ease-out) .05s, background-color .2s;}
+.nav-item{position:relative; z-index:1; border-radius:999px; padding:10px 14px; color:var(--text); font-weight:500; font-size:14px; transition:color .45s var(--ease-out) .12s, background-color .2s;}
 .nav-item .ic{display:inline-flex; width:18px; height:18px; align-items:center; justify-content:center;}
 .nav-item .ic svg{width:18px; height:18px;}
 .nav-item:hover{background:var(--hover);}
@@ -691,7 +689,7 @@ html[data-theme="dark"] .doc-table a, html[data-theme="dark"] .report-row td a{c
 
 /* modals */
 .modal-overlay{background:rgba(12,13,16,.38); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px);}
-.modal{background:var(--card); color:var(--text); border-radius:26px; box-shadow:var(--shadow-lg); border:1px solid var(--border); animation:modalIn .42s var(--ease-out);}
+.modal{background:var(--card); color:var(--text); border-radius:26px; box-shadow:var(--shadow-lg); border:1px solid var(--border); animation:modalIn .5s var(--ease-out);}
 @keyframes modalIn{from{opacity:0; transform:translateY(14px) scale(.97);} to{opacity:1; transform:none;}}
 .modal-head{border-bottom-color:var(--line) !important;}
 .modal-foot{border-top-color:var(--line) !important;}
@@ -699,11 +697,11 @@ html[data-theme="dark"] .doc-table a, html[data-theme="dark"] .report-row td a{c
 /* configurations: segmented tabs + pill row (both get sliding pills) */
 .cfg-tabs-card{background:transparent; border:none; box-shadow:none; overflow:visible;}
 .cfg-tabs{display:inline-flex; position:relative; gap:2px; padding:5px; background:var(--card); border:1px solid var(--border); border-radius:999px; box-shadow:var(--shadow);}
-.cfg-tab{position:relative; z-index:1; border:0; margin:0; padding:9px 20px; border-radius:999px; font-weight:500; font-size:14px; color:var(--text-muted); background:transparent; transition:color .28s var(--ease-out) .05s;}
+.cfg-tab{position:relative; z-index:1; border:0; margin:0; padding:9px 20px; border-radius:999px; font-weight:500; font-size:14px; color:var(--text-muted); background:transparent; transition:color .45s var(--ease-out) .12s;}
 .cfg-tab.active{color:var(--pill-fg); background:transparent; border:0;}
 .cfg-tabs:not(.has-slide-pill) .cfg-tab.active{background:var(--pill-bg);}
 .cfg-pills{position:relative; padding:14px 2px 4px;}
-.cfg-pill{position:relative; z-index:1; background:transparent; border:1px solid transparent; padding:8px 16px; font-weight:500; color:var(--text-muted); transition:color .28s var(--ease-out) .05s, background-color .2s;}
+.cfg-pill{position:relative; z-index:1; background:transparent; border:1px solid transparent; padding:8px 16px; font-weight:500; color:var(--text-muted); transition:color .45s var(--ease-out) .12s, background-color .2s;}
 .cfg-pill:hover{background:var(--hover); color:var(--text); border-color:transparent;}
 .cfg-pill.active, .cfg-pill.active:hover{background:transparent; color:var(--sky-ink); border-color:transparent;}
 .cfg-pills:not(.has-slide-pill) .cfg-pill.active{background:var(--sky);}
@@ -744,6 +742,14 @@ html[data-theme="dark"] .multi-up-table th{background:var(--thead);}
 
 html[data-theme="dark"] .btn-red{background:#E5484D; color:#fff;}
 html[data-theme="dark"] .btn-orange, html[data-theme="dark"] .btn-gold{color:#fff;}
+/* background watermark: the MP logo, centred in the work area, faint, never blocks clicks */
+.app-watermark{position:fixed; top:calc(50% + 32px); left:calc(232px + (100% - 232px) / 2); width:min(36vw, 440px); aspect-ratio:334/223;
+  transform:translate(-50%, -50%); z-index:35; pointer-events:none;
+  background:url('assets/watermark.png') center / contain no-repeat; opacity:.06;}
+html[data-theme="dark"] .app-watermark{opacity:.08; filter:brightness(1.5) saturate(.8);}
+#appShell:not(.active) .app-watermark{display:none;}
+@media (max-width: 880px){ .app-watermark{left:50%; width:70vw;} }
+@media print{ .app-watermark{display:none;} }
 /* theme switch button icon swap */
 .theme-btn .moon{display:block;} .theme-btn .sun{display:none;}
 html[data-theme="dark"] .theme-btn .moon{display:none;} html[data-theme="dark"] .theme-btn .sun{display:block;}
@@ -753,7 +759,6 @@ html[data-theme="dark"] .theme-btn .moon{display:none;} html[data-theme="dark"] 
   .main{margin-left:0; width:100%; padding:18px 14px 60px;}
   .view-head h2{font-size:24px;}
 }
-@media (prefers-reduced-motion: reduce){ .slide-pill{transition:none;} }
 </style>
 </head>
 <body>
@@ -806,6 +811,7 @@ html[data-theme="dark"] .theme-btn .moon{display:none;} html[data-theme="dark"] 
     </div>
   </div>
 
+  <div class="app-watermark" aria-hidden="true"></div>
   <div class="sidebar">
     <div class="nav-group-label">Document Management</div>
     <button class="nav-item active" data-view="filesView" onclick="openFmDashboard()"><span class="ic">&#128194;</span> Files<span class="nav-badge hidden" id="queueBadge" title="Files waiting for your review/approval">0</span></button>
@@ -2225,11 +2231,11 @@ function uploadOneDocument(meta, file, resolved, onBytes){
 </script>
 <!-- APP_BUILD: bump this (and the same value at the top of both .js files) on every release.
      The ?v= makes browsers fetch the matching files instead of an old cached copy. -->
-<script src="app-workflow.js?v=2026.12.11-1"></script>
-<script src="app-files.js?v=2026.12.11-1"></script>
+<script src="app-workflow.js?v=2026.12.11-4"></script>
+<script src="app-files.js?v=2026.12.11-4"></script>
 <script>
 (function checkBuild(){
-  var want = '2026.12.11-1';
+  var want = '2026.12.11-4';
   var wf = window.__BUILD_WORKFLOW, fl = window.__BUILD_FILES;
   if(wf === want && fl === want) return;
   // An old cached app-workflow.js / app-files.js was loaded: offer a clean reload instead of running mismatched code.
@@ -2244,7 +2250,8 @@ function uploadOneDocument(meta, file, resolved, onBytes){
 <script>
 /* ================= THEME v2: sliding pills, icons, dark mode ================= */
 (function(){
-  const reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const reduce = false; // always animate (Windows 'Animation effects: off' would otherwise make the pill jump)
+  const LEAD_MS = 520, TRAIL_MS = 820; // leading edge / trailing edge durations
   const easeOut = t => 1 - Math.pow(1 - t, 3);                                   // power3.out
   const easeIO  = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; // power3.inOut
   // A pill behind the active item. The edge moving in the travel direction leads
@@ -2275,11 +2282,11 @@ function uploadOneDocument(meta, file, resolved, onBytes){
       cancelAnimationFrame(raf);
       (function step(now){
         const e = now - start;
-        const pl = easeOut(Math.min(1, e / 360)), pt = easeIO(Math.min(1, e / 550));
+        const pl = easeOut(Math.min(1, e / LEAD_MS)), pt = easeIO(Math.min(1, e / TRAIL_MS));
         lead.forEach(k => cur[k] = from[k] + (to[k] - from[k]) * pl);
         trail.forEach(k => cur[k] = from[k] + (to[k] - from[k]) * pt);
         paint(cur);
-        if(e < 550) raf = requestAnimationFrame(step);
+        if(e < TRAIL_MS) raf = requestAnimationFrame(step);
       })(start);
     }
     let q = 0; const schedule = () => { cancelAnimationFrame(q); q = requestAnimationFrame(() => update(false)); };
