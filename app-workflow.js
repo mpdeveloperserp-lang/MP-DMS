@@ -1,4 +1,4 @@
-window.__BUILD_WORKFLOW = '2026.12.11-2'; // must match APP_BUILD in index.html
+window.__BUILD_WORKFLOW = '2026.12.11-4'; // must match APP_BUILD in index.html
 /* ============================================================
    HELPERS
 ============================================================ */
