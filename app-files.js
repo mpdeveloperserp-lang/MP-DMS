@@ -1,4 +1,4 @@
-window.__BUILD_FILES = '2026.12.11-4'; // must match APP_BUILD in index.html
+window.__BUILD_FILES = '2026.12.11-5'; // must match APP_BUILD in index.html
 /* ============================================================
    FILE MANAGER MODULE  (app-files.js)
    IN4Suite-style document file manager, layered on the existing
