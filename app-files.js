@@ -1,4 +1,4 @@
-window.__BUILD_FILES = '2026.11.30-3'; // must match APP_BUILD in index.html
+window.__BUILD_FILES = '2026.12.08-1'; // must match APP_BUILD in index.html
 /* ============================================================
    FILE MANAGER MODULE  (app-files.js)
    IN4Suite-style document file manager, layered on the existing
@@ -2154,4 +2154,303 @@ async function fixProjectMismatches(){
     }
     toast(`Project corrected on ${list.length} document(s).`, 'ok');
   } catch(err) { toast('Could not fix: ' + err.message, 'err'); }
+}
+
+/* ============================================================
+   BULK UPLOAD (admin): users and masters from Excel / CSV
+   Flow: Download template → fill → Choose file → preview (every row checked
+   against what already exists) → Import. Rows already present are skipped,
+   so re-running the same file is safe. Nothing is written until Import.
+============================================================ */
+const XLSX_SRC = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
+let xlsxLoading = null;
+function loadXlsx(){
+  if(window.XLSX) return Promise.resolve(window.XLSX);
+  if(!xlsxLoading) xlsxLoading = new Promise((res, rej) => {
+    const sc = document.createElement('script'); sc.src = XLSX_SRC;
+    sc.onload = () => res(window.XLSX);
+    sc.onerror = () => { xlsxLoading = null; rej(new Error('Could not load the Excel reader. Check the internet connection and try again.')); };
+    document.head.appendChild(sc);
+  });
+  return xlsxLoading;
+}
+const bkNorm = v => String(v == null ? '' : v).trim();
+const bkKey = v => bkNorm(v).toLowerCase().replace(/[^a-z0-9]+/g, '');
+const bkList = v => bkNorm(v).split(/[,;]/).map(x => x.trim()).filter(Boolean);
+function bkTop(type){ return mastersData[type].filter(x => !x.parentId); }
+function bkFindTop(type, name){ const k = name.toLowerCase(); return bkTop(type).find(x => x.name.toLowerCase() === k); }
+function bkFindRoleId(name){
+  const k = name.toLowerCase();
+  return Object.keys(ROLE_LABELS).find(id => id.toLowerCase() === k || String(ROLE_LABELS[id]).toLowerCase() === k) || null;
+}
+const BULK_KINDS = {
+  users: {
+    title: 'Bulk Create Users',
+    cols: [['Name', 'fullname'], ['Email', 'emailid', 'mail'], ['Temporary Password', 'password', 'temppassword'], ['Role', 'mainrole'], ['Department', 'dept'], ['Additional Roles', 'otherroles', 'roles']],
+    sample: [['Ravi Kumar', 'ravi.kumar@mpdevelopers.com', 'Welcome@123', 'Architect', 'Design', 'PD Manager'],
+             ['Priya S', 'priya.s@mpdevelopers.com', 'Welcome@123', 'PD Manager', 'Planning', '']],
+    help: () => `One row per person. <b>Name, Email, Temporary Password</b> (6+ characters) and <b>Role</b> are required. Role, Department and Additional Roles (comma-separated) must match names in Role / Department Master. Users already in DMS (same email) are skipped. Share each person's email and temporary password with them; they can change it with <i>Forgot password?</i>.`,
+    lists: () => [['Roles', Object.values(ROLE_LABELS)], ['Departments', bkTop('departmentMasters').map(d => d.name)]]
+  },
+  projectMasters: {
+    title: 'Bulk Upload Projects',
+    cols: [['Project', 'projectname'], ['Sub-item (Tower / Block)', 'subitem', 'tower', 'block', 'towerblock']],
+    sample: [['MP Winter', 'Tower A'], ['MP Winter', 'Tower B'], ['MP Eden', '']],
+    help: () => `<b>Project</b> is required. Add a <b>Sub-item</b> (tower/block) to create it under that project; repeat the project name on each row for several sub-items. Each new project gets its folder in Files automatically, and each sub-item a subfolder.`
+  },
+  departmentMasters: {
+    title: 'Bulk Upload Departments',
+    cols: [['Department', 'departmentname', 'dept']],
+    sample: [['Design'], ['Engineering'], ['QA/QC']],
+    help: () => `One department per row. Departments that already exist are skipped.`
+  },
+  categoryMasters: {
+    title: 'Bulk Upload Document Categories',
+    cols: [['Document Category', 'category', 'categoryname'], ['Departments', 'department', 'dept'], ['Sub-item', 'subitem', 'documenttype', 'type']],
+    sample: [['Structural Drawings', 'Engineering', ''], ['Architectural Drawings', 'Design, Architecture', 'Working Drawing'], ['Legal Documents', '', '']],
+    help: () => `<b>Document Category</b> is required. <b>Departments</b> (comma-separated, from Department Master) decide where the category appears on Upload; leave it empty for <i>All departments</i>. For a category that already exists, the departments listed are added to it. <b>Sub-item</b> is optional (e.g. a document type).`,
+    lists: () => [['Departments', bkTop('departmentMasters').map(d => d.name)]]
+  },
+  roleMasters: {
+    title: 'Bulk Upload Roles',
+    cols: [['Role', 'rolename'], ['Department', 'dept']],
+    sample: [['Architect', 'Design'], ['Site Engineer', 'Engineering']],
+    help: () => `One role per row; <b>Department</b> is optional and must exist in Department Master. Roles that already exist (and Admin) are skipped.`,
+    lists: () => [['Departments', bkTop('departmentMasters').map(d => d.name)]]
+  }
+};
+let bk = { kind: null, rows: [], running: false };
+
+function openBulkUpload(kind){
+  if(!fmIsAdmin()) return;
+  const K = BULK_KINDS[kind];
+  bk = { kind, rows: [], running: false };
+  document.getElementById('bkTitle').textContent = K.title;
+  document.getElementById('bkHelp').innerHTML = K.help();
+  document.getElementById('bkFileName').textContent = '';
+  document.getElementById('bkSummary').innerHTML = '';
+  document.getElementById('bkTableWrap').classList.add('hidden');
+  document.getElementById('bkProgWrap').style.display = 'none';
+  document.getElementById('bkProgBar').style.width = '0';
+  const btn = document.getElementById('bkImportBtn'); btn.disabled = true; btn.textContent = 'Import';
+  openModal('bulkModalOverlay');
+  loadXlsx().catch(() => {}); // warm up
+}
+function closeBulkUpload(){
+  if(bk.running){ toast('An import is running; please wait until it finishes.', 'err'); return; }
+  closeModal('bulkModalOverlay');
+}
+async function downloadBulkTemplate(){
+  try {
+    const XLSX = await loadXlsx();
+    const K = BULK_KINDS[bk.kind];
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet([K.cols.map(c => c[0]), ...K.sample]);
+    ws['!cols'] = K.cols.map(c => ({ wch: Math.max(18, c[0].length + 4) }));
+    XLSX.utils.book_append_sheet(wb, ws, 'Upload');
+    if(K.lists){
+      const lists = K.lists();
+      const n = Math.max(...lists.map(l => l[1].length), 0);
+      const aoa = [lists.map(l => l[0])];
+      for(let i = 0; i < n; i++) aoa.push(lists.map(l => l[1][i] || ''));
+      const ref = XLSX.utils.aoa_to_sheet(aoa);
+      ref['!cols'] = lists.map(() => ({ wch: 26 }));
+      XLSX.utils.book_append_sheet(wb, ref, 'Valid values');
+    }
+    XLSX.writeFile(wb, `MP-DMS-${K.title.replace(/^Bulk (Upload|Create) /, '').replace(/\s+/g, '-')}-template.xlsx`);
+  } catch(err) { toast(err.message, 'err'); }
+}
+async function onBulkFileChosen(input){
+  const file = input.files && input.files[0]; input.value = '';
+  if(!file) return;
+  document.getElementById('bkFileName').textContent = file.name;
+  try {
+    const XLSX = await loadXlsx();
+    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: false });
+    const K = BULK_KINDS[bk.kind];
+    const headerIdx = aoa.findIndex(r => r.some(c => bkNorm(c)));
+    if(headerIdx < 0){ toast('The file is empty.', 'err'); return; }
+    const header = aoa[headerIdx].map(bkKey);
+    // exact heading matches first, then partial ones, never using a column twice
+    const used = new Set();
+    const colIdx = K.cols.map(names => {
+      const keys = names.map(bkKey);
+      const ix = header.findIndex((h, i) => h && !used.has(i) && keys.includes(h));
+      if(ix >= 0) used.add(ix);
+      return ix;
+    }).map((ix, ci) => {
+      if(ix >= 0) return ix;
+      const keys = K.cols[ci].map(bkKey);
+      const j = header.findIndex((h, i) => h && !used.has(i) && keys.some(k => h.startsWith(k) || k.startsWith(h)));
+      if(j >= 0) used.add(j);
+      return j;
+    });
+    if(colIdx[0] < 0){ toast(`Couldn't find the "${K.cols[0][0]}" column. Use the template's headings in the first row.`, 'err'); return; }
+    const data = aoa.slice(headerIdx + 1).filter(r => r.some(c => bkNorm(c)))
+      .map((r, i) => ({ line: headerIdx + i + 2, v: colIdx.map(ix => ix >= 0 ? bkNorm(r[ix]) : '') }));
+    if(!data.length){ toast('No data rows found under the headings.', 'err'); return; }
+    if(data.length > 2000){ toast('Please upload at most 2,000 rows at a time.', 'err'); return; }
+    bk.rows = bulkValidate(bk.kind, data);
+    renderBulkPreview();
+  } catch(err) { console.error(err); toast('Could not read the file: ' + err.message, 'err'); }
+}
+// Each row → { line, v:[...], status:'new'|'skip'|'error', msg }
+function bulkValidate(kind, data){
+  const seen = new Set();
+  if(kind === 'users'){
+    const emails = new Set(usersData.map(u => String(u.email || '').toLowerCase()));
+    return data.map(r => {
+      const [name, email, pw, role, dept, extra] = r.v;
+      const err = m => ({ ...r, status: 'error', msg: m });
+      if(!name || !email || !pw || !role) return err('Name, Email, Password and Role are required');
+      if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return err('Email looks invalid');
+      if(pw.length < 6) return err('Password needs 6+ characters');
+      const roleId = bkFindRoleId(role); if(!roleId) return err(`Role "${role}" is not in Role Master`);
+      const d = dept ? bkFindTop('departmentMasters', dept) : null; if(dept && !d) return err(`Department "${dept}" is not in Department Master`);
+      const extraIds = []; for(const x of bkList(extra)){ const id = bkFindRoleId(x); if(!id) return err(`Role "${x}" is not in Role Master`); if(id !== roleId) extraIds.push(id); }
+      const k = email.toLowerCase();
+      if(seen.has(k)) return err('Same email appears earlier in the file'); seen.add(k);
+      if(emails.has(k)) return { ...r, status: 'skip', msg: 'Already a user' };
+      return { ...r, status: 'new', msg: 'New user', data: { name, email, password: pw, role: roleId, department: d ? d.name : '', roles: [...new Set(extraIds)] } };
+    });
+  }
+  if(kind === 'departmentMasters'){
+    return data.map(r => {
+      const name = r.v[0]; const k = name.toLowerCase();
+      if(seen.has(k)) return { ...r, status: 'skip', msg: 'Repeated in the file' }; seen.add(k);
+      return bkFindTop(kind, name) ? { ...r, status: 'skip', msg: 'Already exists' } : { ...r, status: 'new', msg: 'New department', data: { name } };
+    });
+  }
+  if(kind === 'roleMasters'){
+    return data.map(r => {
+      const [name, dept] = r.v; const k = name.toLowerCase();
+      if(k === 'admin') return { ...r, status: 'skip', msg: 'Admin is built in' };
+      const d = dept ? bkFindTop('departmentMasters', dept) : null;
+      if(dept && !d) return { ...r, status: 'error', msg: `Department "${dept}" is not in Department Master` };
+      if(seen.has(k)) return { ...r, status: 'skip', msg: 'Repeated in the file' }; seen.add(k);
+      return roleMastersData.some(x => x.name.toLowerCase() === k) ? { ...r, status: 'skip', msg: 'Already exists' }
+        : { ...r, status: 'new', msg: 'New role', data: { name, department: d ? d.name : '' } };
+    });
+  }
+  // projectMasters / categoryMasters: a top-level entry plus an optional sub-item
+  const isCat = kind === 'categoryMasters';
+  const plannedParents = new Map(); // lower name -> { depts:Set }
+  return data.map(r => {
+    const name = r.v[0], deptsRaw = isCat ? r.v[1] : '', sub = isCat ? r.v[2] : r.v[1];
+    const depts = [];
+    for(const x of bkList(deptsRaw)){ const d = bkFindTop('departmentMasters', x); if(!d) return { ...r, status: 'error', msg: `Department "${x}" is not in Department Master` }; depts.push(d.name); }
+    const k = name.toLowerCase();
+    const existing = bkFindTop(kind, name);
+    const parts = [];
+    let parentNew = false, addDepts = [];
+    if(!existing && !plannedParents.has(k)){ parentNew = true; plannedParents.set(k, { depts: new Set(depts) }); parts.push(isCat ? 'New category' : 'New project'); }
+    else if(!existing){ depts.forEach(d => plannedParents.get(k).depts.add(d)); }
+    if(existing && isCat){ addDepts = depts.filter(d => !(existing.departments || []).includes(d)); if(addDepts.length) parts.push('Add departments: ' + addDepts.join(', ')); }
+    let subNew = false;
+    if(sub){
+      const sk = k + '>' + sub.toLowerCase();
+      const subExists = existing && mastersData[kind].some(x => x.parentId === existing.id && x.name.toLowerCase() === sub.toLowerCase());
+      if(!subExists && !seen.has(sk)){ subNew = true; parts.push('New sub-item'); }
+      seen.add(sk);
+    }
+    if(!parts.length) return { ...r, status: 'skip', msg: 'Already exists' };
+    return { ...r, status: 'new', msg: parts.join(' + '), data: { name, existingId: existing ? existing.id : null, parentNew, depts, addDepts, sub: subNew ? sub : '' } };
+  }).map(r => { // put the full department list on the row that creates a new category
+    if(isCat && r.status === 'new' && r.data.parentNew) r.data.depts = [...plannedParents.get(r.data.name.toLowerCase()).depts];
+    return r;
+  });
+}
+function renderBulkPreview(){
+  const K = BULK_KINDS[bk.kind];
+  const n = s => bk.rows.filter(r => r.status === s).length;
+  const shown = bk.kind === 'users' ? (r, i) => i === 2 ? '••••••' : r.v[i] : (r, i) => r.v[i];
+  document.getElementById('bkHead').innerHTML = `<tr><th style="width:46px;">Row</th>${K.cols.map(c => `<th>${escapeHtml(c[0])}</th>`).join('')}<th style="width:190px;">Result</th></tr>`;
+  document.getElementById('bkBody').innerHTML = bk.rows.map((r, ri) => `<tr>
+    <td>${r.line}</td>${K.cols.map((c, i) => `<td>${escapeHtml(shown(r, i) || '')}</td>`).join('')}
+    <td id="bkSt${ri}">${bulkStatusHtml(r)}</td></tr>`).join('');
+  document.getElementById('bkTableWrap').classList.remove('hidden');
+  const nNew = n('new'), nSkip = n('skip'), nErr = n('error');
+  document.getElementById('bkSummary').innerHTML = `<b>${nNew}</b> to import &middot; ${nSkip} already there (skipped)` +
+    (nErr ? ` &middot; <span style="color:var(--red);"><b>${nErr}</b> with errors</span> (fix them in the file and choose it again, or import the rest now)` : '');
+  const btn = document.getElementById('bkImportBtn');
+  btn.disabled = !nNew; btn.textContent = nNew ? `Import ${nNew} row${nNew === 1 ? '' : 's'}` : 'Import';
+}
+function bulkStatusHtml(r){
+  const c = { new: 'var(--teal, #12806A)', skip: 'var(--text-muted)', error: 'var(--red)', done: 'var(--teal, #12806A)', failed: 'var(--red)' }[r.status];
+  const icon = r.status === 'done' ? '&#10003; ' : r.status === 'failed' ? '&#10007; ' : '';
+  return `<span style="color:${c}; font-weight:${r.status === 'new' || r.status === 'done' ? 600 : 400};">${icon}${escapeHtml(r.msg)}</span>`;
+}
+function bkSet(ri, status, msg){ Object.assign(bk.rows[ri], { status, msg }); const el = document.getElementById('bkSt' + ri); if(el) el.innerHTML = bulkStatusHtml(bk.rows[ri]); }
+async function runBulkImport(){
+  if(bk.running) return;
+  const todo = bk.rows.map((r, i) => i).filter(i => bk.rows[i].status === 'new');
+  if(!todo.length) return;
+  if(!confirm(`${BULK_KINDS[bk.kind].title}: import ${todo.length} row(s)?`)) return;
+  bk.running = true;
+  const btn = document.getElementById('bkImportBtn'); btn.disabled = true;
+  document.getElementById('bkProgWrap').style.display = 'block';
+  const prog = k => { document.getElementById('bkProgBar').style.width = (k / todo.length * 100) + '%'; btn.textContent = `Importing ${k} of ${todo.length}…`; };
+  let ok = 0, bad = 0;
+  try {
+    if(bk.kind === 'users'){
+      const app2 = firebase.initializeApp(firebaseConfig, 'bulk-' + Date.now());
+      const auth2 = app2.auth();
+      for(let j = 0; j < todo.length; j++){
+        const ri = todo[j], d = bk.rows[ri].data;
+        try {
+          const cred = await auth2.createUserWithEmailAndPassword(d.email, d.password);
+          await db.collection('users').doc(cred.user.uid).set({
+            name: d.name, email: d.email, role: d.role, roles: d.roles, department: d.department, enabled: true,
+            createdAt: firebase.firestore.FieldValue.serverTimestamp(), createdBy: currentUser.uid
+          });
+          await auth2.signOut();
+          bkSet(ri, 'done', 'Created'); ok++;
+        } catch(err) {
+          bkSet(ri, 'failed', err.code === 'auth/email-already-in-use' ? 'Email already has a login (not in DMS users)' : friendlyAuthError(err)); bad++;
+          if(err.code === 'auth/too-many-requests'){ await new Promise(r => setTimeout(r, 4000)); }
+        }
+        prog(j + 1);
+        await new Promise(r => setTimeout(r, 250)); // gentle pace for Firebase sign-up limits
+      }
+      app2.delete().catch(() => {});
+    } else {
+      const now = firebase.firestore.FieldValue.serverTimestamp();
+      const col = db.collection(bk.kind);
+      const newIds = new Map(); // lower name -> id of a parent created in this run
+      let batch = db.batch(), inBatch = [], count = 0;
+      const flush = async () => {
+        if(!inBatch.length) return;
+        try { await batch.commit(); inBatch.forEach(ri => { bkSet(ri, 'done', bk.rows[ri].msg.replace(/^New /, 'Added ')); ok++; }); }
+        catch(err) { inBatch.forEach(ri => { bkSet(ri, 'failed', err.message); bad++; }); }
+        prog(ok + bad); batch = db.batch(); inBatch = []; count = 0;
+      };
+      for(const ri of todo){
+        const d = bk.rows[ri].data;
+        if(bk.kind === 'departmentMasters') { batch.set(col.doc(), { name: d.name, parentId: null, createdAt: now }); count++; }
+        else if(bk.kind === 'roleMasters') { batch.set(col.doc(), { name: d.name, department: d.department, createdAt: now }); count++; }
+        else {
+          let parentId = d.existingId || newIds.get(d.name.toLowerCase());
+          if(d.parentNew){
+            const ref = col.doc(); parentId = ref.id; newIds.set(d.name.toLowerCase(), ref.id);
+            const rec = { name: d.name, parentId: null, createdAt: now };
+            if(bk.kind === 'categoryMasters') rec.departments = d.depts;
+            batch.set(ref, rec); count++;
+          }
+          if(d.addDepts && d.addDepts.length && d.existingId){
+            batch.update(col.doc(d.existingId), { departments: firebase.firestore.FieldValue.arrayUnion(...d.addDepts) }); count++;
+          }
+          if(d.sub){ batch.set(col.doc(), { name: d.sub, parentId, createdAt: now }); count++; }
+        }
+        inBatch.push(ri);
+        if(count >= 400) await flush();
+      }
+      await flush();
+    }
+  } finally {
+    bk.running = false;
+    btn.textContent = 'Import'; btn.disabled = true;
+    toast(`Imported ${ok} row(s)${bad ? `, ${bad} failed (reason shown in the list)` : ''}.`, bad ? 'err' : 'ok');
+  }
 }
